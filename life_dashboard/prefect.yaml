@@ -53,16 +53,18 @@ deployments:
     entrypoint: fitbit_exporter/fitbit_flow.py:fitbit_flow
     work_pool: *common_work_pool
     schedules:
-      # 15分ごと（Fitbit APIレート150req/h以内、睡眠データ鮮度改善）
+      # ★2026-11-03 停止★ レガシー Fitbit Web API は 2026-10-30 に廃止された（410 Gone）。
+      # 取得は life_bronze_google_health に一本化した。過去分の bronze は残っているので、
+      # deployment 自体は消さずにスケジュールだけ止めている。
       - cron: "*/15 * * * *"
         timezone: "Asia/Tokyo"
+        active: false
     parameters: {}
     enforce_parameter_schema: true
 
-  # Fitbit の後継。レガシー Fitbit Web API は 2026年9月に停止する（月内の
-  # 正確な日付は Google 未公表）。体重・体脂肪は 2026-08-31 を最後に
-  # 既に配信が止まっていた。停止日が読めないので life_bronze_fitbit と
-  # しばらく並行稼働させ、切れる瞬間に穴を空けない。
+  # Fitbit の後継。レガシー Fitbit Web API は 2026-10-30 に廃止された。
+  # 2026-11-03 から、体重・体脂肪・歩数・睡眠に加えて心拍・HRV・SpO2・呼吸数・皮膚温・
+  # 活動・運動もここで取る（google_health_scraper.py の DATA_TYPES 参照）。
   - name: life_bronze_google_health
     tags: *common_tags
     entrypoint: google_health_exporter/google_health_flow.py:google_health_flow
@@ -197,6 +199,15 @@ deployments:
     parameters: {}
     enforce_parameter_schema: false
 
+  # コンディション見守りの手動実行・過去分の作り直し。スケジュールなし（通常は日次FBの中で毎日判定される）。
+  # 初回は backfill_days=90 などで推移を作っておくと、画面で経過が見える。
+  - name: life_condition_manual
+    tags: *common_tags
+    entrypoint: ai_feedback/condition.py:condition_flow
+    work_pool: *common_work_pool
+    parameters: {}
+    enforce_parameter_schema: false
+
   # 手動リラン用（起床検知を待たずに生成したいとき）。スケジュールなし。
   - name: life_ai_feedback_daily_manual
     tags: *common_tags
@@ -231,6 +242,15 @@ deployments:
     parameters: {}
     enforce_parameter_schema: true
 
+  # 溜まった古い版（snapshot）を一度に片付ける手動 flow。スケジュールなし。夜間に1回だけ回す想定。
+  # 週次 deep と同じ記録（Prefect Variable: iceberg_reclaim_state）を使うので、途中で止まっても続きは週次が引き継ぐ。
+  - name: life_iceberg_reclaim_catchup
+    tags: *common_tags
+    entrypoint: common/compaction_flow.py:iceberg_reclaim_catchup_flow
+    work_pool: *common_work_pool
+    parameters: {}
+    enforce_parameter_schema: false
+
   - name: life_iceberg_compaction_deep
     tags: *common_tags
     entrypoint: common/compaction_flow.py:iceberg_compaction_flow
@@ -238,6 +258,7 @@ deployments:
     schedules:
       # 日曜 03:00 JST のみ: optimize + expire + remove_orphan_files（重い reclaim を
       # オフピークの週1に集約）。3時間の timeout ガードあり。
+      # reclaim は 2.5h の予算内で「長く reclaim されていない表から」回し、残りは翌週に続ける（2026-10-28）。
       - cron: "0 3 * * 0"
         timezone: "Asia/Tokyo"
     parameters:

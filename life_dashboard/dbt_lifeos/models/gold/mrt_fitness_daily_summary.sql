@@ -68,7 +68,7 @@ fitbit_activities_aggregated AS (
         SUM(duration_sec) AS total_duration_sec,
         SUM(steps) AS total_steps,
         SUM(calories) AS total_calories
-    FROM {{ ref('fitbit_activity') }}
+    FROM {{ ref('int_fitbit_activity_dedup') }}  -- 重複をまとめたもの（2026-11-08）
     {% if is_incremental() %}
     -- 直近14日分を再計算してマージ（7日平均のために6日余分に読む）
     WHERE CAST(dt AS DATE) >= date_add('day', -{{ lookback_days }}, current_date)

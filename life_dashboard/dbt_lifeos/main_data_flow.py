@@ -49,6 +49,43 @@ def _dbt_build_with_retry(select_args: list[str]) -> None:
     raise last_error
 
 
+# gold は10分ごとの run では7日分だけ作り直す（速さのため）。silver は14日分作り直すので、
+# 8〜14日前の silver が後から直っても gold に伝わらず、古い値のまま残っていた
+# （2026-11-08: スマホ解錠の日次マートで74日分が古い計算のまま、深夜の解錠が0回扱い）。
+# 1日1回だけ silver と同じ14日分を作り直して、取り残しを防ぐ。
+GOLD_DAYS_FAST = 7
+GOLD_DAYS_DAILY = 14
+GOLD_DAILY_HOUR_JST = 5  # この時刻以降の最初の run で1回
+GOLD_DAILY_VARIABLE = "dbt_gold_wide_last_date"
+
+
+def _gold_reprocess_days() -> int:
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    from prefect.variables import Variable
+
+    now = datetime.now(ZoneInfo("Asia/Tokyo"))
+    today = now.date().isoformat()
+    try:
+        last = Variable.get(GOLD_DAILY_VARIABLE, default="")
+        if now.hour >= GOLD_DAILY_HOUR_JST and last != today:
+            return GOLD_DAYS_DAILY  # 済みの印は build が通ってから付ける（_mark_gold_daily_done）
+    except Exception as e:  # noqa: BLE001 - Variable が読めなくても通常の run は止めない
+        print(f"{GOLD_DAILY_VARIABLE} を読めなかった（今回は{GOLD_DAYS_FAST}日分）: {e}")
+    return GOLD_DAYS_FAST
+
+
+def _mark_gold_daily_done() -> None:
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    from prefect.variables import Variable
+
+    try:
+        Variable.set(GOLD_DAILY_VARIABLE, datetime.now(ZoneInfo("Asia/Tokyo")).date().isoformat(), overwrite=True)
+    except Exception as e:  # noqa: BLE001
+        print(f"{GOLD_DAILY_VARIABLE} を書けなかった（次の run でもう一度14日分を作る）: {e}")
+
+
 @flow(name="LifeOS Integrated Data Pipeline")
 def main_data_flow(reprocess_days: int | None = None):
     """
@@ -61,13 +98,17 @@ def main_data_flow(reprocess_days: int | None = None):
     sync_table_partition(table_name="timeline_external")
 
     silver_vars = ["--vars", f"reprocess_days: {reprocess_days}"] if reprocess_days else []
-    gold_vars = ["--vars", f"reprocess_days: {reprocess_days or 7}"]
+    gold_days = reprocess_days or _gold_reprocess_days()
+    gold_vars = ["--vars", f"reprocess_days: {gold_days}"]
+    print(f"gold reprocess_days = {gold_days}")
 
     print("STEP 1: Building Silver & Intermediate layers...")
     _dbt_build_with_retry(["--select", "models/silver", "models/intermediate", *silver_vars])
 
     print("STEP 2: Building Gold layer...")
     _dbt_build_with_retry(["--select", "models/gold", *gold_vars])
+    if not reprocess_days and gold_days == GOLD_DAYS_DAILY:
+        _mark_gold_daily_done()
 
 
 if __name__ == "__main__":

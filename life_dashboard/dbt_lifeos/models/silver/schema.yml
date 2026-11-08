@@ -53,6 +53,11 @@ models:
       - name: log_id
         tests: [unique, not_null]
 
+  - name: gh_exercise_source
+    columns:
+      - name: log_id
+        tests: [unique, not_null]
+
   - name: fitbit_heartrate
     columns:
       - name: heartrate_pk

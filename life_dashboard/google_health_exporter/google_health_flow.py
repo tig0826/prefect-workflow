@@ -1,4 +1,6 @@
-"""Google Health API から体重・体脂肪・歩数・睡眠を取って bronze に置く。
+"""Google Health API から体重・体脂肪・歩数・睡眠・心拍・HRV・SpO2・呼吸数・皮膚温・活動を取って bronze に置く。
+
+★2026-11-03: レガシー Fitbit Web API は 2026-10-30 に廃止された。以後の取得元はここだけ。★
 
 レガシー Fitbit Web API の後継。2026年9月に旧APIが止まるまでは
 fitbit_flow と並行稼働させる（停止日が月内のどこかで未公表なので、
@@ -21,9 +23,9 @@ from zoneinfo import ZoneInfo
 from prefect import flow, task
 from prefect.blocks.system import Secret
 
-from common.storage_tasks import save_json_to_s3
+from common.storage_tasks import connect_s3_client, save_json_to_s3
 from common.trino_tasks import create_external, sync_table_partition
-from google_health_exporter.google_health_scraper import DATA_TYPES, GoogleHealthScraper
+from google_health_exporter.google_health_scraper import ALL_KEYS, GoogleHealthScraper
 
 TOKEN_BLOCK_NAME = "google-health-token"
 CLIENT_ID_BLOCK_NAME = "google-health-client-id"
@@ -76,7 +78,27 @@ def scrape_range(
         token_dict=token,
         refresh_cb=update_prefect_token_block,
     )
-    return scraper.fetch_range(start, end)
+    buckets = scraper.fetch_range(start, end)
+    return {"buckets": buckets, "errors": scraper.errors}
+
+
+RAW_PREFIX = "google_health/raw"
+
+
+def load_saved_record(date_str: str) -> dict:
+    """その日にすでに保存してある record を返す。無ければ空。
+
+    取得に失敗した型を null で上書きしないために使う（前回取れていた値を残す）。
+    """
+    try:
+        s3, bucket = connect_s3_client()
+        obj = s3.get_object(Bucket=bucket, Key=f"{RAW_PREFIX}/dt={date_str}/data.jsonl")
+        line = obj["Body"].read().decode("utf-8").strip().splitlines()[0]
+        return json.loads(json.loads(line)["raw_json"])
+    except Exception as e:  # 無い・読めないときは引き継がないだけ
+        if "NoSuchKey" not in str(e):
+            print(f"{date_str}: 前回分を読めなかった（引き継がない）: {e}")
+        return {}
 
 
 @flow(name="Life Metrics: Google Health Exporter", log_prints=True)
@@ -95,7 +117,10 @@ def google_health_flow(
         end = today
     print(f"対象期間 (JST): {start} 〜 {end}")
 
-    buckets = scrape_range(client_id, client_secret, token, start, end)
+    scraped = scrape_range(client_id, client_secret, token, start, end)
+    buckets, errors = scraped["buckets"], scraped["errors"]
+    if errors:
+        print(f"取れなかった型: {errors}")
 
     has_error = False
     saved = 0
@@ -108,8 +133,15 @@ def google_health_flow(
         # fitbit_flow で 0歩・0kcal が恒久的に凍結したのと同じ事故になる。
         failed = [k for k, v in payload.items() if v is None]
         if failed:
-            print(f"{date_str}: 取得できなかったデータ型 {failed}")
-            has_error = True
+            # 前回保存した値があればそれを残す（一時障害で null に上書きしない）
+            saved_before = load_saved_record(date_str)
+            kept = [k for k in failed if saved_before.get(k) is not None]
+            for k in kept:
+                payload[k] = saved_before[k]
+            print(f"{date_str}: 取得できなかったデータ型 {failed}（前回の値を残した: {kept}）")
+            # 一時的な失敗（429/5xx）だけなら Failed にしない。次の実行で取り直される
+            if any(errors.get(k) != "transient" for k in failed):
+                has_error = True
 
         present = {k: v for k, v in payload.items() if v}
         if not present:
@@ -120,7 +152,7 @@ def google_health_flow(
         print(f"{date_str}: {counts}")
 
         record = {"date": date_str}
-        for key, _, _, _ in DATA_TYPES:
+        for key in ALL_KEYS:
             # 取得失敗は null、データ無しは [] として残す。
             # 下流が「欠測」と「本当に0」を区別できるようにする。
             record[key] = payload[key]

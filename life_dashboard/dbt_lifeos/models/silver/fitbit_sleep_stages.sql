@@ -50,6 +50,8 @@ raw_fitbit AS (
     FROM {{ source('hive_life_bronze', 'fitbit_external') }} f
     CROSS JOIN cutoff c
     WHERE f.dt >= c.min_dt
+      -- レガシーは切替日（gh_cutover_date）の前日まで。以降は gh_* から
+      AND f.dt < '{{ var("gh_cutover_date") }}'
 ),
 
 sessions AS (
@@ -97,10 +99,62 @@ short_intervals AS (
     CROSS JOIN UNNEST(short_data) AS d(el)
 ),
 
+-- ★2026-11-03: 切替日（gh_cutover_date）以降は Google Health の睡眠セッションの stages / shortAwakenings から★
+-- 段階名はレガシーにそろえて小文字（DEEP→deep, LIGHT→light, REM→rem, AWAKE→wake）。
+-- shortAwakenings はレガシーの shortData（短時間覚醒）に相当するので stage は wake にする。
+-- log_id は fitbit_sleep.sql と同じ作り方（データ点の名前の xxhash64）。
+gh_sessions AS (
+    SELECT g.dt, p
+    FROM {{ source('hive_life_bronze', 'google_health_external') }} g
+    CROSS JOIN cutoff c
+    CROSS JOIN UNNEST(CAST(json_extract(json_parse(g.raw_json), '$.sleep') AS ARRAY(JSON))) AS t(p)
+    WHERE g.dt >= c.min_dt AND g.dt >= '{{ var("gh_cutover_date") }}'
+      AND json_extract_scalar(p, '$.name') IS NOT NULL
+),
+
+gh_stage_rows AS (
+    SELECT
+        gs.dt,
+        from_big_endian_64(xxhash64(to_utf8(json_extract_scalar(gs.p, '$.name')))) AS log_id,
+        COALESCE(CAST(json_extract_scalar(gs.p, '$.sleep.metadata.mainSleep') AS BOOLEAN), false) AS is_main_sleep,
+        'stages' AS sleep_type,
+        false AS is_short_wake,
+        st.el
+    FROM gh_sessions gs
+    CROSS JOIN UNNEST(CAST(json_extract(gs.p, '$.sleep.stages') AS ARRAY(JSON))) AS st(el)
+    UNION ALL
+    SELECT
+        gs.dt,
+        from_big_endian_64(xxhash64(to_utf8(json_extract_scalar(gs.p, '$.name')))) AS log_id,
+        COALESCE(CAST(json_extract_scalar(gs.p, '$.sleep.metadata.mainSleep') AS BOOLEAN), false) AS is_main_sleep,
+        'stages' AS sleep_type,
+        true AS is_short_wake,
+        sw.el
+    FROM gh_sessions gs
+    CROSS JOIN UNNEST(CAST(json_extract(gs.p, '$.sleep.shortAwakenings') AS ARRAY(JSON))) AS sw(el)
+),
+
+gh_intervals AS (
+    SELECT
+        dt, log_id, is_main_sleep, sleep_type, is_short_wake,
+        CAST(from_iso8601_timestamp(json_extract_scalar(el, '$.startTime')) AT TIME ZONE 'Asia/Tokyo' AS TIMESTAMP) AS stage_start_jst,
+        CASE
+            WHEN is_short_wake THEN 'wake'
+            WHEN json_extract_scalar(el, '$.type') = 'AWAKE' THEN 'wake'
+            ELSE lower(json_extract_scalar(el, '$.type'))
+        END AS stage,
+        CAST(date_diff('second',
+            from_iso8601_timestamp(json_extract_scalar(el, '$.startTime')),
+            from_iso8601_timestamp(json_extract_scalar(el, '$.endTime'))) AS INTEGER) AS stage_seconds
+    FROM gh_stage_rows
+),
+
 combined AS (
     SELECT * FROM main_intervals
     UNION ALL
     SELECT * FROM short_intervals
+    UNION ALL
+    SELECT * FROM gh_intervals
 ),
 
 -- 同じパーティションを取り直したときに区間が二重にならないようにする

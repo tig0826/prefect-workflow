@@ -12,6 +12,8 @@ WITH base AS (
         dt,
         json_extract_scalar(raw_json, '$.raw_json') AS real_json
     FROM {{ source('hive_life_bronze', 'fitbit_external') }}
+    -- レガシー Fitbit は切替日（gh_cutover_date）の前日まで。以降は下の gh_rows（Google Health）から作る
+    WHERE dt < '{{ var("gh_cutover_date") }}'
     {% if is_incremental() %}
     -- dt >= MAX(dt) だけだと「翌日の dt が現れた瞬間に前日を二度と読み直さない」
     -- ため、その一瞬 bronze が欠けていた日（Fitbit API の一時失敗や
@@ -19,7 +21,7 @@ WITH base AS (
     -- silver は NULL のままで、gold の COALESCE により 0歩・0kcal・睡眠なしと
     -- して表示され続ける。直近 N 日を毎回読み直して自己修復させる。
     -- 1日1行のモデルなので再マージのコストは無視できる。
-    WHERE dt >= (
+    AND dt >= (
         SELECT CAST(date_add('day', -{{ reprocess_days }}, CAST(MAX(dt) AS DATE)) AS VARCHAR)
         FROM {{ this }}
     )
@@ -61,6 +63,49 @@ parsed AS (
         CAST(json_extract_scalar(real_json, '$.body.body.fat') AS DOUBLE) AS legacy_body_fat_pct,
         CAST(json_extract_scalar(real_json, '$.body.body.bmi') AS DOUBLE) AS legacy_bmi
     FROM base
+),
+
+-- ★2026-11-03: 切替日（gh_cutover_date）以降の行（レガシー Fitbit Web API は 2026-10-30 廃止）★
+-- 歩数・睡眠・活動・安静時心拍を Google Health から作る（列の意味はレガシーにそろえてある。
+-- 詳細は gh_daily_metrics.sql）。体重・体脂肪は下の gh_daily で従来どおり付く。
+gh_rows AS (
+    -- 型はレガシー側（parsed）にそろえる。合計は BIGINT になるが、既存の列は INTEGER なので
+    -- そのままだと MERGE で型が合わずに落ちる
+    SELECT
+        dt,
+        CAST(steps AS INTEGER) AS steps,
+        CAST(calories_out AS INTEGER) AS calories_out,
+        CAST(activity_calories AS INTEGER) AS activity_calories,
+        CAST(calories_bmr AS INTEGER) AS calories_bmr,
+        CAST(floors AS INTEGER) AS floors,
+        CAST(elevation AS DOUBLE) AS elevation,
+        CAST(sedentary_minutes AS INTEGER) AS sedentary_minutes,
+        CAST(lightly_active_minutes AS INTEGER) AS lightly_active_minutes,
+        CAST(fairly_active_minutes AS INTEGER) AS fairly_active_minutes,
+        CAST(very_active_minutes AS INTEGER) AS very_active_minutes,
+        CAST(total_minutes_asleep AS INTEGER) AS total_minutes_asleep,
+        CAST(total_time_in_bed AS INTEGER) AS total_time_in_bed,
+        CAST(sleep_deep_minutes AS INTEGER) AS sleep_deep_minutes,
+        CAST(sleep_light_minutes AS INTEGER) AS sleep_light_minutes,
+        CAST(sleep_rem_minutes AS INTEGER) AS sleep_rem_minutes,
+        CAST(sleep_wake_minutes AS INTEGER) AS sleep_wake_minutes,
+        CAST(resting_heart_rate AS INTEGER) AS resting_heart_rate,
+        CAST(NULL AS DOUBLE) AS legacy_weight_kg,
+        CAST(NULL AS DOUBLE) AS legacy_body_fat_pct,
+        CAST(NULL AS DOUBLE) AS legacy_bmi
+    FROM {{ ref('gh_daily_metrics') }}
+    {% if is_incremental() %}
+    WHERE dt >= (
+        SELECT CAST(date_add('day', -{{ reprocess_days }}, CAST(MAX(dt) AS DATE)) AS VARCHAR)
+        FROM {{ this }}
+    )
+    {% endif %}
+),
+
+all_rows AS (
+    SELECT * FROM parsed
+    UNION ALL
+    SELECT * FROM gh_rows
 ),
 
 -- ここから体重・体脂肪の取得元を Google Health に移す。
@@ -186,5 +231,5 @@ SELECT
         p.legacy_bmi
     ) AS bmi
 
-FROM parsed p
+FROM all_rows p
 LEFT JOIN gh_daily g ON g.dt = p.dt

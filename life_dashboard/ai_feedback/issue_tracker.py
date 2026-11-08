@@ -138,9 +138,86 @@ def load_active_issues() -> list[dict]:
                 "parent": h.get("parent"),
                 "action_candidate": h.get("action_candidate"),
                 "n_actions": h.get("n_actions"),
+                "created_at": h.get("created_at"),
+                "rebaselined": h.get("rebaselined"),
             }
         )
     return rows
+
+
+# ─────────────────────────────────────────────────────────────
+# 計測の切替（2026-11-08）
+# ─────────────────────────────────────────────────────────────
+# データ元が変わると、行動が同じでも値の水準が変わる。切替前に測った baseline と
+# 切替後の値を比べると、計測の差を「改善・悪化」と読んでしまう。
+# 実例: 11/3 に Fitbit → Google Health に切り替えた後、#58「平日の座位時間」が
+# 打った手も無いのに目標を5日連続で満たして卒業した（GH は非装着時間を座位に数えない）。
+#
+# 切替日から hold_days の間は、その指標の判定（卒業・close・後戻り・棄却・改善/悪化の実況）を止める。
+# 期間が明けたら、切替後の値で baseline を測り直してから判定を再開する。
+MEASUREMENT_CHANGES = [
+    {
+        "date": "2026-11-03",
+        "hold_days": 21,
+        # metric_sql にこれらが含まれていれば影響を受ける
+        "markers": ("mrt_fitness_daily_summary", "fitbit_", "gh_daily_metrics", "int_fitbit_"),
+        "what": "歩数・睡眠・座位時間・心拍などの計測元が Fitbit から Google Health に切り替わった",
+    },
+]
+
+
+def measurement_hold(issue: dict, eval_date: str) -> dict | None:
+    """切替前の baseline のまま切替後を評価している指標なら、その情報を返す。"""
+    sql = (issue.get("metric_sql") or "").lower()
+    for ch in MEASUREMENT_CHANGES:
+        if eval_date < ch["date"] or not any(m in sql for m in ch["markers"]):
+            continue
+        created = issue.get("created_at") or ""
+        rebased = issue.get("rebaselined") or ""
+        if (created and created >= ch["date"]) or rebased >= ch["date"]:
+            continue  # baseline が切替後に測られている
+        until = (datetime.date.fromisoformat(ch["date"]) + datetime.timedelta(days=ch["hold_days"])).isoformat()
+        return {"since": ch["date"], "until": until, "what": ch["what"], "rebaseline_due": eval_date >= until}
+    return None
+
+
+def rebaseline_after_measurement_change(evaluated: list[dict], eval_date: str) -> list[dict]:
+    """保留期間が明けた指標の baseline を、切替後の実測値で測り直す。
+
+    目標は「baseline からどれだけ動かすか」の比率を保つ。ただし新しい baseline が
+    元の目標をすでに満たしていなければ目標は変えない（計測の差で目標が楽になる方向にだけ直す）。
+    """
+    done = []
+    for e in evaluated:
+        h = e.get("measurement_hold")
+        if not h or not h.get("rebaseline_due") or e.get("current_value") is None:
+            continue
+        old_b, tgt = e.get("baseline_value"), e.get("target_value")
+        new_b = round(float(e["current_value"]), 1)
+        fields = {"baseline": str(new_b), "rebaselined": eval_date}
+        new_t = tgt
+        if old_b and tgt is not None and _meets(new_b, float(tgt), e.get("target_direction") or ""):
+            new_t = round(new_b * float(tgt) / float(old_b), 1)
+            fields["target"] = str(new_t)
+        note = (
+            f"[auto] {h['since']} に{h['what']}ため、{h['until']} まで判定を止めていた。"
+            f"切替後の実測値で baseline を測り直した: {old_b} → {new_b}"
+            + (f"、目標も同じ比率で {tgt} → {new_t}" if new_t != tgt else "")
+            + "。以後はこの値と比べる。"
+        )
+        try:
+            gt.set_metric_fields(int(e["issue_id"]), fields, note)
+        except Exception as ex:  # noqa: BLE001
+            print(f"⚠️ #{e['issue_id']}: baseline の測り直しに失敗: {ex}")
+            continue
+        e["baseline_value"], e["target_value"] = new_b, new_t
+        e["rebaselined"], e["measurement_hold"] = eval_date, None
+        e["change_from_baseline_pct"] = 0.0
+        e["progress_pct"] = 0.0
+        e["is_moving"] = False
+        print(f"📏 rebaselined #{e['issue_id']}: {old_b} → {new_b}")
+        done.append(e)
+    return done
 
 
 def load_problems() -> list[dict]:
@@ -391,6 +468,7 @@ def evaluate_all_issues(eval_date: str) -> list[dict]:
             "progress_pct": progress_pct,
             "is_moving": is_moving,
             "history": metric_history(issue["issue_id"], days=28),
+            "measurement_hold": measurement_hold(issue, eval_date),
         })
     return results
 
@@ -641,6 +719,8 @@ def enforce_abandonment(evaluated: list[dict]) -> list[dict]:
         # 評価できていない（データ欠損）ものは仕分けない。欠損は無効果ではない。
         if e.get("current_value") is None:
             continue
+        if e.get("measurement_hold"):
+            continue  # 計測元の切替中は「動いていない」も判定できない
         if e.get("is_moving"):
             continue
 
@@ -722,6 +802,8 @@ def enforce_graduation(evaluated: list[dict]) -> list[dict]:
     for e in evaluated:
         if e.get("status") not in GRADUATABLE_STATUSES:
             continue
+        if e.get("measurement_hold"):
+            continue  # 計測元の切替で baseline と比べられない
         # 履歴の末尾から連続で目標を満たしている日数を数える。
         # 単日の達成で卒業させると、ノイズで上振れした日に誤って外れる。
         streak = target_streak(e)
@@ -729,9 +811,12 @@ def enforce_graduation(evaluated: list[dict]) -> list[dict]:
             continue
         target = e.get("target_value")
 
-        natural = e.get("status") == "untested"
+        # ★2026-11-08: 打った手の有無で決める★ 以前は status == "untested" だけを見ていたので、
+        # open のまま打った手が無い仮説（#58）の卒業を「打った手が効いた」と書いていた。
+        natural = (e.get("n_actions") or 0) == 0
+        e["natural"] = natural
         head = (
-            "[auto] 打った手は付いていない（untested）が、" if natural else "[auto] "
+            "[auto] 打った手は付いていないが、" if natural else "[auto] "
         )
         natural_note = (
             "打ち手なしで自然に目標へ届いた。何が効いたかは分からないので、"
@@ -786,6 +871,8 @@ def enforce_verification(evaluated: list[dict]) -> tuple[list[dict], list[dict]]
     for e in evaluated:
         if e.get("status") != "verifying" or e.get("graduated_now"):
             continue
+        if e.get("measurement_hold"):
+            continue  # 計測元の切替中は close も後戻りも判定しない
         target = e.get("target_value")
         direction = e.get("target_direction")
         if target is None or direction not in ("decrease", "increase"):
@@ -953,10 +1040,24 @@ def revive_untested() -> list[dict]:
         f"/repos/{gt.REPO}/issues?labels=life:hypothesis&state=open&per_page=100"
     )
     for i in rows or []:
-        if gt._label_value(i, "status:") != "untested":
+        # ★open も対象（2026-10-15）★ 以前は untested だけを見ていたので、まだ沈んでいない
+        # open の仮説に本人が「#N を試す」と言って打ち手が付いても open のまま残り、
+        # baseline も打ち直されず、日次FBは「未介入」と言い続けていた（#52 → #53）。
+        prev_status = gt._label_value(i, "status:") or "open"
+        if prev_status not in ("untested", "open"):
+            continue
+        summary = i.get("sub_issues_summary")
+        if isinstance(summary, dict) and not summary.get("total"):
             continue
         actions = gt.load_actions_for(i["number"])
         if not actions:
+            continue
+        if prev_status == "open":
+            # open の baseline は起票時（＝打ち手の前）に測ったものなので、そのまま比較に使える。
+            # 打ち直すと、打ち手を始めてから今日までの効果が消える（#49 → #51 のように既に効いているもの）。
+            gt.set_status_label(i["number"], "testing")
+            print(f"▶️ #{i['number']}: 打った手があるので open → testing")
+            revived.append({"issue_id": str(i["number"]), "title": i["title"]})
             continue
         metric = gt.parse_metric(i.get("body") or "")
         if not metric:
@@ -972,7 +1073,7 @@ def revive_untested() -> list[dict]:
         gt.set_baseline(
             i["number"],
             value,
-            f"[auto] 打った手が紐づいたため untested → testing に復帰。"
+            f"[auto] 打った手が紐づいたため {prev_status} → testing にした。"
             f"baseline を現時点の実測値 {value} に打ち直した（最初の介入: {first}）。"
             f"介入前の baseline と比べると、介入前の変動を効果として誤読するため。",
         )

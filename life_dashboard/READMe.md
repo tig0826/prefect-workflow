@@ -170,6 +170,7 @@ GitHub が唯一の正で、Trino には載せない（出どころが2つにな
 2. Secret ブロック `gmail-app-password` にアプリパスワードを入れる
 3. Variable `report_mail_address` に Gmail アドレスを入れる（送信元＝宛先）
 4. （任意）Variable `life_dashboard_url`。省略時 `http://life.mynet`
+5. （任意）Variable `report_mail_to`。宛先を送信元と別にする。**送信元と同じアドレス宛てだと Gmail は受信トレイに出さず送信済みにだけ入れる**ので、`自分+report@gmail.com` のような + 付きの別名を入れる
 
 必要なもの: pod から `life.mynet:80` と `smtp.gmail.com:465` に出られること、
 イメージに matplotlib（pyproject に追加済み）と日本語フォント（Dockerfile の `fonts-noto-cjk`）。
@@ -300,9 +301,56 @@ open / testing / untested
   （#44 締切がないと動けない構造、#46 ADHD特性と体重）も、打った手が無ければ untested になる
 - **司書は1往復につき1件しか処理できない。** 「#3 と #12 を閉じていい」とまとめて言われても1件だけ
 
-## 🔄 Fitbit Web API の停止と Google Health への移行（2026-09）
+## 🩺 コンディションの見守り（ai_feedback/condition.py）
 
-**レガシー Fitbit Web API は 2026年9月に停止する**（月内の正確な日付は Google 未公表）。
+気分の落ち込みや自律神経の乱れは、本人が自覚するより先に生活のデータに出ることが多い。
+毎朝の日次FBの中で「前日」を判定し、`life_gold.condition_daily` に保存する。
+日次FB（見守りモードのプロンプト）・チャット・ダッシュボードのヘッダーがこれを読む。
+
+- **普段との比較**: 判定日の 8〜35 日前を「普段」とし、中央値とばらつき（MAD）から外れているかを見る。
+  直近5日のうち3日以上ずれている信号だけを数える（1日だけの変動では反応しない）
+- **信号**: 睡眠の短さ/長さ・就寝の遅れ・安静時心拍・HRV・歩数・座位・深夜の解錠・連続解錠・
+  受け身の娯楽・業務/勉強/開発（勤務日のみ）・摂取カロリーの増減・食事記録の途切れ
+- **できごと**（普段との比較ではなく起きたこと自体）: 夜(21〜5時)/朝(5〜10時)のデリバリーアプリ使用、
+  その人の上位10%を超える食事、4時間未満の睡眠
+- **段階**: スコア = 続いている信号の数 + できごとの重み。2以上で「注意」、4以上で「警戒」。
+  注意が2週間続いた場合も警戒にする
+- 「警戒」に上がった日だけメールを送る（`report_mail_to` 宛て）
+- 人に頼ることは一般的な言い方（身近な人・医療機関・相談窓口）で勧める。個別の相談先は持たない
+- デリバリーアプリ名は Prefect Variable `care_delivery_apps`（カンマ区切り）で上書きできる
+
+### 初回の過去分作成
+
+`prefect deployment run 'Condition Check/life_condition_manual' -p backfill_days=90`
+（ダッシュボードのチップで4週間の推移が見えるようになる）
+
+## 🔄 Fitbit Web API の停止と Google Health への移行（2026-09〜11）
+
+**レガシー Fitbit Web API は 2026-10-30 に廃止された。** 手元のトークンが切れるまでは使えていたが、
+2026-11-03 9:30 JST のトークン更新が `410` で拒否され、以後すべての取得が失敗した
+（エラー文: "The legacy Fitbit Web API and OAuth 2.0 endpoints were decommissioned on October 30, 2026"）。
+再認証では直らない。`life_bronze_fitbit` はスケジュールを止めてある（過去分の bronze は残す）。
+
+### 2026-11-03 の全面移行
+
+- 取得: `google_health_scraper.py` の `DATA_TYPES`（list）・`DAILY_ROLLUP_TYPES`（1日の合計）・
+  `MINUTE_ROLLUP_TYPES`（1分ごとの集計。心拍）。filter 項目と応答のキーは
+  `google_health_exporter/probe_data_types.py` で実測確認した（日次の集計型は `<型>.date` で絞る、
+  exercise はどの filter 項目も拒否されるので新しい順に辿る、など）
+- silver: `fitbit_summary` / `fitbit_sleep` / `fitbit_sleep_stages` / `fitbit_heartrate` /
+  `fitbit_recovery` / `fitbit_activity` は**名前と列をそのまま**にして、
+  `dbt_project.yml` の `gh_cutover_date`（2026-11-03）以降の行を Google Health から作る
+  （11/2 までは Fitbit で取れていた。睡眠・運動は取得元で番号が違うので、同じ日を両方から作らない）。
+  下流（gold・ダッシュボード・日次FB・見守り）は変えていない。日ごとの値は `gh_daily_metrics.sql`
+- 取得元が変わって意味が少し変わるもの:
+  - 睡眠: Google Health は短い覚醒をはさんだ睡眠を1セッションにまとめることがある
+    （レガシーで「主睡眠＋朝の昼寝」に分かれていた日が1本になる）。日ごとの合計はほぼ一致
+  - SpO2 の min / max: 推定区間の下限・上限で代用
+  - 皮膚温: その夜の値 − 基準値（レガシーの nightlyRelative と同じ意味）
+  - VO2max: Google Health に日次の値が無い（0件）ので NULL
+  - 心拍: 1分ごとの平均を四捨五入（レガシーの intraday と同じ粒度）
+- 移行前の数日（10/25〜11/02）で歩数と睡眠の合計をレガシーと比べ、歩数はほぼ一致（±20歩）、
+  睡眠も多くの日で一致することを確認した
 Google が Fitbit を Google Health に統合し、健康データが GCP の Restricted スコープに
 再分類されたため、旧APIは廃止される。
 
@@ -319,8 +367,8 @@ Google が Fitbit を Google Health に統合し、健康データが GCP の Re
 
 | 項目 | 取得元 |
 |---|---|
-| 体重・体脂肪・BMI | **Google Health**（移行済み） |
-| 歩数・睡眠・心拍・カロリー | レガシー Fitbit（旧APIが死ぬまで並行稼働） |
+| 体重・体脂肪・BMI | **Google Health**（2026-09 移行） |
+| 歩数・睡眠・心拍・カロリー・HRV・SpO2・呼吸数・皮膚温・活動・運動 | **Google Health**（2026-10-30 以降。それより前はレガシー Fitbit） |
 
 `life_bronze_google_health`（15分ごと・直近2日）と
 `life_bronze_google_health_backfill`（毎日 04:10・直近14日）の2枠で取る。
@@ -328,6 +376,23 @@ Google が Fitbit を Google Health に統合し、健康データが GCP の Re
 後から入った値やその時だけAPIが失敗した日が永久に欠ける。実例が 2026-08-23 の体重で、
 今APIを叩けば 92.9kg が返るのに bronze は null のまま。silver の14日自己修復は
 bronze が更新されない限り効かない。
+
+### 切替後の指標の判定（2026-11-08）
+- 計測元が変わると値の水準が変わる（例: Google Health の座位時間は睡眠と非装着を含まないので、Fitbit より少なく出る）。
+  切替前の baseline のまま比べると、計測の差を改善・悪化と読む（#58 が打った手なしで「卒業」した）
+- `ai_feedback/issue_tracker.py` の `MEASUREMENT_CHANGES` に切替日を登録してある。metric_sql が
+  `mrt_fitness_daily_summary` / `fitbit_*` を読む仮説は、切替から21日間は卒業・close・後戻り・棄却・改善/悪化の実況を止め、
+  明けたら切替後の実測値で baseline を測り直す（`rebaselined:` を metric に書く。目標は比率を保つ）
+- 計測元をまた変えるときは、ここに1行足す
+- Google Health API はときどき 503 を返す。`_urlopen_with_retry` が 429/5xx を最大3回取り直し、
+  それでも取れなかった型は前回保存した値を残す（null で上書きしない）。一時的な失敗だけなら flow は Failed にしない
+
+### 運動の記録は重複して届く（2026-11-08）
+- 切替前の Fitbit でも、同じ散歩が別の logId で2〜3件入っていた（2,334件のうち実体は374件）
+- Google Health では出どころ違いで届く: FITBIT（ウォッチ）/ HEALTH_CONNECT（スマホの Google Fit）/
+  GOOGLE_WEB_API（同じ時刻・長さの複製で歩数が2〜3倍。信用しない）。出どころは `gh_exercise_source` に持つ
+- silver の `fitbit_activity` は元の記録を全部残し、使う側は `int_fitbit_activity_dedup`（ephemeral）を読む。
+  同じ種類で時間が重なる記録を1件にまとめる（GOOGLE_WEB_API 以外を優先 → いちばん長い記録）。足し算はしない
 
 ### Google Health API の仕様（実測で確認したもの）
 
@@ -522,6 +587,12 @@ UI は `life_dashboard_ui/deploy.sh` がこのビルドから apply・rollout �
   それ以前は未分類で BROWSING に落ちていたので、再処理していない期間と比べるときは注意。
 - **音楽は娯楽と分ける**。`cat_main='MUSIC'`（YouTube Music / Spotify / Amazon Music）は
   作業BGMなので、ダッシュボードの Leisure（`ENT_CATS = MEDIA/MANGA/GAME/SOCIAL`）から除外している。
+
+### gold の作り直しは1日1回だけ14日分（2026-11-08）
+10分ごとの run では gold は7日分だけ作り直す（silver は14日分）。8〜14日前の silver が後から直っても gold に伝わらず、
+`mrt_ai_phone_daily` の古い74日分が古い計算のまま残っていた（深夜の解錠が0回扱いになり、見守りの「普段」がずれた）。
+今は JST 5時以降の最初の run だけ gold も14日分作り直す（Prefect Variable `dbt_gold_wide_last_date`）。
+それより古い日を直したいときは、手元で `uv run dbt run --select <model> --vars 'reprocess_days: N'`（merge なので削除は起きない）。
 
 ### mrt_behavior_slots_15m に --full-refresh を打つ前に確認する
 `bounds` / `time_spine` の窓が全期間を覆っているか。以前は `bounds` が

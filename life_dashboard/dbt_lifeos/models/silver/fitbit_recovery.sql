@@ -31,8 +31,9 @@ WITH raw_fitbit AS (
         dt,
         json_extract_scalar(raw_json, '$.raw_json') AS real_json
     FROM {{ source('hive_life_bronze', 'fitbit_external') }}
+    WHERE dt < '{{ var("gh_cutover_date") }}'
     {% if is_incremental() %}
-    WHERE dt >= (
+    AND dt >= (
         SELECT CAST(date_add('day', -{{ reprocess_days }}, CAST(MAX(target_date) AS DATE)) AS VARCHAR)
         FROM {{ this }}
     )
@@ -60,9 +61,31 @@ extracted AS (
     FROM raw_fitbit
 ),
 
+-- ★2026-11-03: 切替日（gh_cutover_date）以降は Google Health から（gh_daily_metrics.sql）★
+-- VO2max は Google Health に日次の値が無かった（daily-vo2-max が0件）ので NULL。
+-- SpO2 の min / max は、Google Health の推定区間の下限・上限で代用している。
+gh AS (
+    SELECT
+        CAST(dt AS DATE) AS target_date,
+        hrv_daily_rmssd, hrv_deep_rmssd, breathing_rate,
+        spo2_avg, spo2_min, spo2_max, skin_temp_relative,
+        CAST(NULL AS VARCHAR) AS vo2_max_range,
+        CAST(azm_total AS INTEGER) AS azm_total,
+        CAST(azm_fat_burn AS INTEGER) AS azm_fat_burn,
+        CAST(azm_cardio AS INTEGER) AS azm_cardio,
+        CAST(azm_peak AS INTEGER) AS azm_peak
+    FROM {{ ref('gh_daily_metrics') }}
+    {% if is_incremental() %}
+    WHERE dt >= (
+        SELECT CAST(date_add('day', -{{ reprocess_days }}, CAST(MAX(target_date) AS DATE)) AS VARCHAR)
+        FROM {{ this }}
+    )
+    {% endif %}
+),
+
 deduped AS (
     SELECT *, ROW_NUMBER() OVER (PARTITION BY target_date ORDER BY target_date) AS rn
-    FROM extracted
+    FROM (SELECT * FROM extracted UNION ALL SELECT * FROM gh)
     WHERE target_date IS NOT NULL
 )
 

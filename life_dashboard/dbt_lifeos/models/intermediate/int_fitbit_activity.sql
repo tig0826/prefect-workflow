@@ -11,7 +11,7 @@
 
 WITH fitbit_activities_filtered AS (
     SELECT *
-    FROM {{ ref('fitbit_activity') }}
+    FROM {{ ref('int_fitbit_activity_dedup') }}  -- 重複をまとめたもの（2026-11-08）
     WHERE LOWER(activity_name) NOT IN ('walk', 'walking')
     {% if is_incremental() %}
       AND start_time_jst >= date_add(
