@@ -588,7 +588,12 @@ UI は `life_dashboard_ui/deploy.sh` がこのビルドから apply・rollout �
 - **音楽は娯楽と分ける**。`cat_main='MUSIC'`（YouTube Music / Spotify / Amazon Music）は
   作業BGMなので、ダッシュボードの Leisure（`ENT_CATS = MEDIA/MANGA/GAME/SOCIAL`）から除外している。
 
-### gold の作り直しは1日1回だけ14日分（2026-11-08）
+### 作り直す範囲は10分ごとに2日・1日1回7日（2026-11-19）
+- 10分ごとの run は silver・gold とも直近2日だけ、JST 5時以降の最初の run だけ7日分。7日より前は手動で `reprocess_days` を渡す
+- 理由: 10分ごとに14日分を書き直していたため Iceberg の版と管理ファイルが溜まり、iceberg バケットが 6.6TiB（今のデータは0.4GB）になった
+- 掃除（reclaim）は日曜だけでなく毎晩（月〜土の 03:00 の compaction にも reclaim: true）
+
+### gold の作り直しは1日1回だけ14日分（2026-11-08）（← 11/19 に上の方式へ置き換え）
 10分ごとの run では gold は7日分だけ作り直す（silver は14日分）。8〜14日前の silver が後から直っても gold に伝わらず、
 `mrt_ai_phone_daily` の古い74日分が古い計算のまま残っていた（深夜の解錠が0回扱いになり、見守りの「普段」がずれた）。
 今は JST 5時以降の最初の run だけ gold も14日分作り直す（Prefect Variable `dbt_gold_wide_last_date`）。

@@ -29,7 +29,8 @@ WITH unlocks AS (
         LAG(unlock_ts_jst) OVER (ORDER BY unlock_ts_jst) AS prev_unlock_ts
     FROM {{ ref('aw_unlock_events') }}
     {% if is_incremental() %}
-    WHERE unlock_ts_jst >= date_add('day', -{{ reprocess_days }}, date_trunc('day', current_timestamp AT TIME ZONE 'Asia/Tokyo'))
+    -- 1日余分に読む: 範囲の先頭の日の「前日の最後の解錠からの間隔」（夜の長い無操作区間）を取りこぼさないため
+    WHERE unlock_ts_jst >= date_add('day', -{{ reprocess_days }} - 1, date_trunc('day', current_timestamp AT TIME ZONE 'Asia/Tokyo'))
     {% endif %}
 ),
 
@@ -57,6 +58,9 @@ daily AS (
         -- 5分以内の連続解錠。落ち着かずに何度も開いている状態
         COUNT_IF(gap_min IS NOT NULL AND gap_min <= 5) AS rapid_reunlock_count
     FROM with_gap
+    {% if is_incremental() %}
+    WHERE event_date_jst >= CAST(date_add('day', -{{ reprocess_days }}, date_trunc('day', current_timestamp AT TIME ZONE 'Asia/Tokyo')) AS DATE)
+    {% endif %}
     GROUP BY event_date_jst
 )
 
