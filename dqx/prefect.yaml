@@ -11,6 +11,9 @@ build:
     tag: latest
     dockerfile: ./Dockerfile
     platform: linux/amd64
+    # 土台イメージを毎回取り直さない（取り直すと上流の更新でChrome・.venvの層が作り直しになり、約1.8GBのpushになる）。
+    # 土台を更新したいときは docker pull python:3.11-slim-bookworm などをしてからデプロイする
+    pull: false
 
 # push section allows you to manage if and how this project is uploaded to remote locations
 push:
