@@ -10,3 +10,7 @@ core-db-*.sql
 
 # dbt のログは成果物ではない
 **/logs/dbt.log
+
+# 作業用の一時ファイル（MinIO キー一覧 23MB・dbt の SQL 書き出し）。成果物ではない
+life_dashboard/metadata_keys.tsv.gz
+life_dashboard/aw_render.json
