@@ -26,6 +26,8 @@ from google.genai import types
 from prefect import flow, task
 from prefect.blocks.system import Secret
 
+from ai_feedback import condition as cond
+from ai_feedback import github_tickets as gt
 from ai_feedback import issue_tracker as it
 from ai_feedback.ai_feedback_flow import fetch_context
 from common.retry_policy import STORAGE_RETRY
@@ -686,6 +688,35 @@ def build_daily_context(day_date: str, night_date: str, eval_date: str) -> dict:
             }
             for p in problems
         ]
+        # ★課題の状態の指標（2026-11-12）★ 指標を書いてある課題だけ、今の値と起票時・4週前・目安を付ける。
+        # 重さの付け直し（review_problem_labels）と「閉じてよいか」の提案がこれを根拠にする。
+        try:
+            states = {int(e["issue_id"]): e for e in it.evaluate_problems(eval_date)}
+            for p in ctx["problems"]:
+                e = states.get(p["number"])
+                if not e or e.get("current_value") is None:
+                    continue
+                p["state"] = {
+                    "metric": readable(e.get("metric_name")),
+                    "unit": e.get("metric_unit"),
+                    "baseline": e.get("baseline_value"),
+                    "value_4w_ago": e.get("value_4w_ago"),
+                    "current": round(float(e["current_value"]), 2),
+                    "target": e.get("target_value"),
+                    "direction": e.get("target_direction"),
+                    "days_meeting_target": e.get("target_streak"),
+                    "measurement_hold": (
+                        {k: e["measurement_hold"][k] for k in ("since", "until", "what")}
+                        if e.get("measurement_hold") else None
+                    ),
+                }
+            asked = it.suggest_problem_closes(list(states.values()), eval_date)
+            if asked:
+                ctx["close_suggested_today"] = [
+                    {"number": int(a["issue_id"]), "title": a["title"]} for a in asked
+                ]
+        except Exception as ex:  # noqa: BLE001
+            print(f"⚠️ 課題の指標の評価に失敗（指標なしで続行）: {ex}")
 
     # untested の課題に介入が紐づいていたら testing に戻す。
     # ★評価より先に走らせる★ 復帰時に baseline を打ち直すので、
@@ -704,6 +735,11 @@ def build_daily_context(day_date: str, night_date: str, eval_date: str) -> dict:
     # 進行中の課題と、その metric が実際にどう動いたか
     # （verifying も評価はする。実況するのは下で open/testing に絞ったものだけ）
     evaluated = it.evaluate_all_issues(eval_date)
+    # 計測元の切替で止めていた指標は、期間が明けたら切替後の値で baseline を測り直す
+    try:
+        it.rebaseline_after_measurement_change(evaluated, eval_date)
+    except Exception as ex:  # noqa: BLE001
+        print(f"⚠️ baseline の測り直しに失敗: {ex}")
     # ★戻り値には abandoned と untested の両方が入る★
     # 「反証された」と「一度も試していない」を混ぜて報告すると、
     # 本人に誤った既知事項が伝わるので必ず分けて扱う。
@@ -719,7 +755,7 @@ def build_daily_context(day_date: str, night_date: str, eval_date: str) -> dict:
             # 親の課題。**仮説の metric 達成は課題の解決を意味しない**ので、
             # どの課題にぶら下がっているかを見せないと取り違える。
             "parent_problem": e.get("parent"),
-            "metric": e["metric_name"],
+            "metric": readable(e["metric_name"]),
             "unit": e["metric_unit"],
             "baseline": e["baseline_value"],
             "current": e["current_value"],
@@ -733,12 +769,33 @@ def build_daily_context(day_date: str, night_date: str, eval_date: str) -> dict:
             # 打った手（子の life:action）が付いているか。付いていない仮説は
             # 言及4回で untested に沈むので、その前に本人へ試すかを聞く材料にする。
             "has_action": (e.get("n_actions") or 0) > 0,
-            "action_candidate": e.get("action_candidate"),
+            # ★打った手があるなら「試しますか」の材料は渡さない（2026-10-15）★
+            # 本人が「#52 を試す」と言って子チケット(#53)が作られた後も、モデルが前日の自分の
+            # 文面を写して「試す場合はチャットで」と2日続けて聞いていた。
+            "action_candidate": None if (e.get("n_actions") or 0) > 0 else e.get("action_candidate"),
             # 日付で重複を除いた履歴（同じ日に複数回評価されることがある）
             "history": [{"d": d, "v": v} for d, v in it.daily_values(e.get("history"))][-14:],
+            # 計測元の切替で baseline と比べられない期間（since〜until）。この間は改善・悪化を言わない
+            "measurement_hold": (
+                {k: e["measurement_hold"][k] for k in ("since", "until", "what")}
+                if e.get("measurement_hold") else None
+            ),
         }
         for e in evaluated if e["status"] in it.NARRATED_STATUSES
     ]
+    for a in ctx["active_issues"]:
+        if not a["has_action"]:
+            continue
+        try:
+            acts = gt.load_actions_for(int(a["issue_id"]))
+        except Exception:  # noqa: BLE001
+            acts = []
+        if acts:
+            first = min(x["created_at"] for x in acts)[:10]
+            a["actions"] = [{"number": x["number"], "title": x["title"], "started": x["created_at"][:10]} for x in acts]
+            a["action_started_days"] = (
+                datetime.date.fromisoformat(day_date) + datetime.timedelta(days=1) - datetime.date.fromisoformat(first)
+            ).days
     if abandoned:
         ctx["abandoned_today"] = [
             {"issue_id": a["issue_id"], "title": a["title"], "reason": a.get("abandon_reason")}
@@ -771,8 +828,8 @@ def build_daily_context(day_date: str, night_date: str, eval_date: str) -> dict:
             {"issue_id": g["issue_id"], "title": g["title"],
              "metric": g.get("metric_name"), "streak": g.get("graduation_streak"),
              "parent": g.get("parent"),
-             # 打った手なしで自然に届いたもの（untested からの卒業）
-             "natural": g.get("graduated_from") == "untested"}
+             # 打った手なしで届いたもの（打った手の有無で決める。2026-11-08）
+             "natural": bool(g.get("natural"))}
             for g in graduated
         ]
         done = {g["issue_id"] for g in graduated}
@@ -812,6 +869,7 @@ def build_daily_context(day_date: str, night_date: str, eval_date: str) -> dict:
 
     # 同じ領域ばかり語らないための材料（詳細は pick_under_covered の説明を参照）
     ctx["recent_feedback_history"] = fetch_recent_feedback(day_date)
+    mark_narration(ctx, day_date)
     ctx["under_covered_domains"] = pick_under_covered(ctx)
     deviations = fetch_metric_deviations(day_date)
     if deviations:
@@ -821,6 +879,209 @@ def build_daily_context(day_date: str, night_date: str, eval_date: str) -> dict:
 
     ctx["mode"] = detect_mode(ctx)
     return ctx
+
+
+# ── 実況の間引き（2026-10-15）──
+# 「実況は継続性が価値なので繰り返してよい」としていたが、実際には #49（夕食）と #8（深夜の画面）が
+# 毎朝ほぼ同じ文面で1枠目を占め、本人から「連続して同じことを言っている」と指摘された。
+# #8 は testing のまま24回言及され、棄却の対象外（enforce_abandonment の説明参照）なので止まる経路が無かった。
+# プロンプトで「繰り返すな」と書くだけでは止まらないので、コードで「今日話す理由があるか」を決める。
+NARRATE_GAP_DAYS = 3          # 最後に触れてから3日以上空いていれば話してよい
+NARRATE_GAP_STALLED_DAYS = 7  # 長く停滞している実験は週1回まで
+STALLED_MENTIONS = 10
+NOTABLE_MOVE = 0.25           # 直近3日平均がその前の3日平均から、baseline→目標の幅の25%以上動いたら「変化あり」
+TREND_BAND = 0.10             # baseline から幅の10%以内なら「横ばい」
+MAX_NARRATED = 2              # 1日に実況してよい実験の数（多いと1枠目が毎日全部入りの総まとめになる）
+
+
+def _days_since_mention(issue_id: str, history: list[dict], today: datetime.date) -> int | None:
+    days = []
+    for fb in history or []:
+        for m in fb.get("messages") or []:
+            if issue_id in [str(x) for x in (m.get("issue_ids") or [])]:
+                days.append((today - datetime.date.fromisoformat(fb["date"][:10])).days)
+    return min(days) if days else None
+
+
+# ── 読みやすさ（2026-10-27）──
+# 日次FBに「『基準 31.6 → 直近3日平均 82』」のような単位の無い数字や、BROWSING・MEDIA のような
+# 分類コード、unlock_count_00_04 のような列名がそのまま出ていた。渡す値の側で直し、出力も念のため直す。
+CODE_LABELS = {
+    "BROWSING": "ネット閲覧", "MEDIA": "動画", "GAME": "ゲーム", "MANGA": "漫画", "SOCIAL": "SNS",
+    "STUDY": "勉強", "WORK": "仕事", "DEVELOP": "開発", "DEV": "開発", "SLEEP": "睡眠", "BATH": "入浴",
+    "TRANSIT": "移動", "READING": "読書", "MUSIC": "音楽", "LIFE": "生活", "UNOBSERVED": "記録なし",
+}
+
+
+def readable(text):
+    """分類コード（大文字の英単語）を日本語に置き換える。それ以外はそのまま。"""
+    if not isinstance(text, str):
+        return text
+    import re
+
+    # \b は日本語の文字と英字の間で境界にならないので、前後が英数字でないことを明示する
+    return re.sub(r"(?<![A-Za-z0-9_])[A-Z][A-Z_]{2,}(?![A-Za-z0-9_])",
+                  lambda m: CODE_LABELS.get(m.group(0), m.group(0)), text)
+
+
+def _fmt(v: float) -> str:
+    return f"{v:.0f}" if abs(v) >= 10 else f"{v:.1f}".rstrip("0").rstrip(".")
+
+
+def _short_unit(unit) -> str:
+    """「分/日」「kcal/日」の /日 は「直近7日平均」の指標名に含まれているので、数字の後ろは短くする。"""
+    if not unit:
+        return ""
+    return str(unit).replace("/日", "").strip()
+
+
+def tidy_messages(messages: list[dict]) -> list[dict]:
+    """生成後の保険: 分類コードを日本語に、データ値を『』で囲んで貼ったものは囲みを外す。列名が残っていたらログに出す。"""
+    import re
+
+    for m in messages:
+        t = m.get("message")
+        if not isinstance(t, str):
+            continue
+        t = readable(t)
+        t = re.sub(r"『((?:基準|最近|直近)[^』]*)』", r"\1", t)
+        leaked = re.findall(r"(?<![A-Za-z0-9_])[a-z]+(?:_[a-z0-9]+)+(?![A-Za-z0-9_])", t)
+        if leaked:
+            print(f"   ⚠️ 列名らしきものが本文に残っている: {leaked}")
+        m["message"] = t
+    return messages
+
+
+def _mean(xs: list[float]) -> float | None:
+    return sum(xs) / len(xs) if xs else None
+
+
+def attach_trend(a: dict) -> None:
+    """実験ごとに「改善 / 横ばい / 悪化」をコードで決めて渡す（2026-10-22）。
+
+    ★なぜコードで決めるか★
+    10/19〜22 の日次FBは、深夜の画面時間（基準99分→直近191分）と深夜の勉強（32分→77分）が
+    はっきり悪化していたのに「停滞気味」と書いていた。is_moving は「目標方向に動いたか」しか
+    表さないので、False が「横ばい」と「悪化」の両方を含み、見守りモードの「やさしく」の指示も
+    重なって、悪化がぼかされた。向きの判断はモデルに任せない。
+    """
+    hist = [float(h["v"]) for h in a.get("history") or [] if h.get("v") is not None]
+    base, tgt = a.get("baseline"), a.get("target")
+    if len(hist) < 3 or base is None or tgt is None or float(base) == float(tgt):
+        return
+    base, tgt = float(base), float(tgt)
+    span = abs(base - tgt)
+    sign = 1.0 if tgt < base else -1.0          # 目標方向に動くと正になる向き
+    recent = _mean(hist[-3:])
+    prev = _mean(hist[-6:-3]) if len(hist) >= 6 else None
+    gain = (base - recent) * sign / span        # baseline→目標の幅を1としたときの前進量
+    label = "改善" if gain > TREND_BAND else "悪化" if gain < -TREND_BAND else "横ばい"
+    a["trend"] = label
+    u = _short_unit(a.get("unit"))
+    a["trend_detail"] = f"基準 {_fmt(base)}{u} → 最近 {_fmt(recent)}{u}（目標 {_fmt(tgt)}{u}）"
+    if prev is not None:
+        step = (prev - recent) * sign / span
+        a["recent_direction"] = "改善中" if step > NOTABLE_MOVE else "悪化中" if step < -NOTABLE_MOVE else "変化小"
+        a["_step"] = abs(step)
+
+
+def mark_narration(ctx: dict, day_date: str) -> None:
+    """active_issues に narrate_today / quiet_reason を付ける。
+
+    話してよいのは: しばらく触れていない / 数日で目に見えて動いた / 目標に届いた・離れた /
+    打った手が始まったばかり。どれでもなければ今日は黙る（悪化も改善もしていない実況は情報が無い）。
+
+    ★2026-10-22 の修正★ 間引きを入れた後も、ほぼ全部が毎日「話す理由あり」になっていた:
+      ・「動いた」を1日の値どうしで比べていたので、日々のばらつきだけで毎日成立した
+        → 直近3日平均とその前の3日平均で比べる
+      ・目標のすぐ近く（#49 の夕食 800kcal 前後）を毎日またぐので「届いた／離れた」が毎日成立した
+        → 2日続けて目標を満たした（満たさなくなった）ときだけ数える
+      ・話す理由があるものが全部実況され、1枠目が毎日全部入りになった → 1日 MAX_NARRATED 件まで
+    """
+    today = datetime.date.fromisoformat(day_date) + datetime.timedelta(days=1)
+    candidates = []
+    for a in ctx.get("active_issues") or []:
+        if a.get("measurement_hold"):
+            # 切替前の baseline と切替後の値は比べられない。向きも出さずに黙る
+            a["narrate_today"] = False
+            a["quiet_reason"] = f"計測元の切替で基準と比べられない（{a['measurement_hold']['until']} まで判定を保留）"
+            continue
+        attach_trend(a)
+        since = _days_since_mention(a["issue_id"], ctx.get("recent_feedback_history") or [], today)
+        stalled = (not a.get("is_moving")) and (a.get("mention_count") or 0) >= STALLED_MENTIONS
+        gap = NARRATE_GAP_STALLED_DAYS if stalled else NARRATE_GAP_DAYS
+        reasons: list[tuple[int, str]] = []          # (優先度, 理由) 小さいほど優先
+        if a.get("action_started_days") is not None and a["action_started_days"] <= 2:
+            reasons.append((0, "打った手が始まったばかり"))
+        hist = [float(h["v"]) for h in a.get("history") or [] if h.get("v") is not None]
+        tgt = a.get("target")
+        if len(hist) >= 4 and tgt is not None:
+            meets = [it._meets(v, float(tgt), a.get("direction") or "") for v in hist[-4:]]
+            if all(meets[2:]) and not any(meets[:2]):
+                reasons.append((1, "目標に届いた（2日続けて）"))
+            elif not any(meets[2:]) and all(meets[:2]):
+                reasons.append((1, "目標から離れた（2日続けて）"))
+        # 動きは毎日続くことがあるので、昨日触れたばかりなら今日は数えない（1日おきまで）
+        if a.get("recent_direction") in ("改善中", "悪化中") and (since is None or since >= 2):
+            reasons.append((2 if a["recent_direction"] == "悪化中" else 3, f"ここ数日で目に見えて{a['recent_direction'][:2]}した"))
+        if since is None or since >= gap:
+            reasons.append((4, "しばらく触れていない"))
+        a["narrate_today"] = False
+        if reasons:
+            reasons.sort()
+            candidates.append((reasons[0][0], -(a.get("_step") or 0), a, [r for _, r in reasons]))
+        else:
+            a["quiet_reason"] = (
+                f"最後に触れてから{since}日で、その後大きな変化が無い"
+                + ("（長く停滞しているので週1回まで）" if stalled else "")
+            )
+    candidates.sort(key=lambda c: (c[0], c[1]))
+    for i, (_, _, a, rs) in enumerate(candidates):
+        if i < MAX_NARRATED:
+            a["narrate_today"] = True
+            a["narrate_reason"] = rs
+        else:
+            a["quiet_reason"] = f"話す理由（{rs[0]}）はあるが、今日はより優先度の高い実験を話す（1日{MAX_NARRATED}件まで）"
+    for a in ctx.get("active_issues") or []:
+        a.pop("_step", None)
+
+
+def drop_quiet_repeats(messages: list[dict], ctx: dict) -> list[dict]:
+    """narrate_today=false の実験だけを扱ったメッセージを落とす（モデルが指示を守らなかったときの保険）。"""
+    quiet = {a["issue_id"] for a in ctx.get("active_issues") or [] if not a.get("narrate_today", True)}
+    if not quiet:
+        return messages
+    kept = [
+        m for m in messages
+        if not (m.get("issue_ids") and all(str(i) in quiet for i in m["issue_ids"]))
+    ]
+    dropped = len(messages) - len(kept)
+    if dropped:
+        print(f"   🔇 今日は話す理由の無い実況を {dropped} 件落とした")
+    return kept or messages
+
+
+def attach_condition(ctx: dict, day_date: str) -> dict | None:
+    """見守りの段階を判定して ctx に入れる。失敗しても日次FBは止めない。"""
+    try:
+        prev = cond.previous_level(day_date)
+        result = cond.evaluate_and_save(day_date)
+    except Exception as ex:  # noqa: BLE001
+        print(f"⚠️ コンディション判定に失敗（見守りなしで続行）: {ex}")
+        return None
+    ctx["condition"] = {
+        "level": result["level"],
+        "level_label": result["level_label"],
+        "precursors": result.get("precursors") or [],
+        "signals": result["signals"],
+        "events": result["events"],
+        "escalation_reason": result["escalation_reason"],
+    }
+    try:
+        cond.maybe_alert(result, prev)
+    except Exception as ex:  # noqa: BLE001
+        print(f"⚠️ 見守りメールの送信に失敗: {ex}")
+    return result
 
 
 # ─────────────────────────────────────────────────────────────
@@ -965,7 +1226,10 @@ BROWSING の増減を「逃避が増えた/減った」と解釈してはいけ�
 - 診断をしない。医療機関の受診が要る話は、そう伝えるだけにとどめる
 
 ### 9. 禁止事項
-- JSONキー名・変数名の出力
+- JSONキー名・変数名・テーブルの列名（`work_core_sec`、`unlock_count_00_04` のような英字と _ の名前）や、
+  英大文字の分類コード（BROWSING・MEDIA など）を本文に出すこと。必ず日本語の言葉に言い換える
+- データの値を『』で囲んでそのまま貼ること。数値は単位を付けて文に溶け込ませる
+  （✗『基準 99 → 直近3日平均 222』 ○「深夜の画面時間は、もともと1日99分だったのが最近は222分に増えています」）
 - 数値の羅列
 - 存在しないデータへの言及（「〇〇のデータがありません」）
 - **ふわっとした一般論**（「バランスよく食べましょう」「睡眠は大切です」のように、
@@ -981,8 +1245,18 @@ _MODE_OPTIMIZE = """\
 
 構成は以下の順で組み立ててください。
 
-1. **進行中の実験の実況（必須・最優先）**
-   `active_issues` の各項目について、metric が baseline からどう動いたかを伝えます。
+1. **進行中の実験の実況（話す理由があるものだけ）**
+   `active_issues` のうち **`narrate_today: true` のものだけ**、metric が baseline からどう動いたかを伝えます
+   （`narrate_reason` が話す理由）。`narrate_today: false` のものは今日は触れないこと
+   （前回から変化が無い実況を毎朝繰り返さないため）。全部 false ならこの枠は省いてよい。
+   `measurement_hold` があるものは、計測元の切替（`what`）で基準と比べられない期間です。
+   改善・悪化・目標達成を**言わないこと**。触れるなら「計測の切替中なので `until` まで評価を保留している」とだけ。
+   `has_action: true` のものは本人が既に打ち手を始めている（`actions` に開始日）。
+   「試しますか」と聞かず、始めてからの変化を伝えること。
+   **向きは `trend`（改善 / 横ばい / 悪化）と `trend_detail` をそのまま使うこと。** 自分で判断し直さない。
+   「停滞」「足踏み」と書いてよいのは `trend: 横ばい` のときだけ。`悪化` を「停滞気味」のように
+   言い換えてはいけない（本人が悪い流れに気づけなくなる）。`recent_direction` はここ数日の向き。
+   1件の実験につき1文で、複数の実験を1つのメッセージに詰め込まない。
    - `is_moving: true` → 効いています。どれだけ動いたかを具体的に
    - `is_moving: false` かつ `mention_count` が多い → 効いていないことを正直に言う
    - `eval_error` がある → 評価できていない。**欠測を「改善」と読まないこと**
@@ -1018,11 +1292,21 @@ _MODE_OPTIMIZE = """\
 `problems` は**実在する課題**で、severity（S1が最も実害が近い）付きです。
 仮説とは別物で、**仮説が反証されても課題は生きています**。
 「何が重いか」はこの severity で判断してください。仮説の数や言及回数ではありません。
+`state` がある課題は、その課題の状態を表す数字です（`baseline`=起票時、`value_4w_ago`=4週前、`current`=今、
+`target`=解決の目安、`days_meeting_target`=目安を続けて満たしている日数）。課題が良くなっている・悪くなっている
+ことを伝えるときはこの数字を根拠にしてください。`measurement_hold` があるものは計測の切替中なので良し悪しを言わない。
+`condition.signals` のうち `precursor` が付いたものは、**崩れの予兆**です。この人の過去のデータで、
+その変化が出たあと業務・勉強・開発の時間が普段より落ちることが多かったもの（`precursor.of` 回の崩れのうち
+`preceded` 回の前に出ていた、平均 `lead_days` 日前）。見守りの段階に関係なく、出ていれば1文で伝え、
+崩れる前にできる負担の小さい手当てを1つ添えてください。断定はせず「過去にはこのあと崩れることが多かった」と言う。
+`close_suggested_today` があれば、その課題は目安を続けて満たしたので「閉じてよいか」をチケットで本人に聞いた、
+と1文で伝えてください（閉じるかは本人が決める）。
 
 `graduated_today` があれば、その仮説は metric の目標を連続で達成したので
 検証を完了し、日次の実況から外れました。**1文で卒業を伝えてください。**
-ただし**課題が解決したとは言わないこと。** 示されたのは「打った手が効いた」ことだけで、
-親の課題が動いたかは別の問題です。効果が別の行動に移っただけの可能性が残ります。
+ただし**課題が解決したとは言わないこと。** 示されたのは「打った手が効いた」こと（`natural: true` なら
+「指標が目標に届いた」こと）だけで、親の課題が動いたかは別の問題です。
+**`natural: true` のときに「打った手が効いた」と書かないこと**（打った手は記録されていない）。効果が別の行動に移っただけの可能性が残ります。
 以後の関心が親の課題に移ることを伝えてください。
 
 `closed_today` があれば、そのチケットを閉じたことを1文ずつ伝えてください。
@@ -1071,9 +1355,53 @@ _MODE_STABILIZE = """\
 "danger" は使わないでください。
 """
 
+_MODE_CARE = """\
+## 見守りモード（`condition.level` が 1 以上の日に追加される）
+
+`condition` は、この人の普段（直近8〜35日前）と比べて**数日続いている変化**と、
+夜・朝のデリバリーや普段より多い食事などの**できごと**をまとめたものです。
+1日だけの変動は入っていません。`level`: 1 = 注意 / 2 = 警戒。
+
+気分の落ち込みや自律神経の乱れは、本人が自覚するより先に生活に出ることが多い。
+典型的には **睡眠の乱れ（寝つけない・寝すぎる・就寝が後ろにずれる）→ 疲れやすさ →
+受け身の娯楽への置き換わり → 活動・食事・人付き合いの変化** の順に広がります。
+今日はこの見方でデータを読み、**いつもより手厚く、やさしく**書いてください。
+
+### 読み方（医学的な一般知見に基づく。一般知見であることは明示する）
+- **睡眠**: 不眠も過眠も、気分の変化の早い段階でよく見られる。就寝時刻の後ろずれは
+  体内時計のずれ（社会的時差ぼけ）につながり、それ自体が気分を下げる方向に働くと考えられている
+- **安静時心拍の上昇・心拍変動（HRV）の低下**: 交感神経が優位で回復が追いついていない状態の目印。
+  ただし**風邪などの体調不良、飲酒、暑さ、強い運動、寝不足**でも同じ動きをする。
+  他の説明がつくかを必ず先に考え、断定しないこと
+- **夜や朝のデリバリー・普段より多い食事**: 疲労やストレスで自炊・外出の気力が落ちたとき、
+  夜更かしで空腹になったときに増えやすい。夜遅い食事は睡眠の質も下げやすく、悪循環の入口になる。
+  **責める材料ではなく「疲れのサイン」として扱う**
+- **受け身の娯楽の増加・活動の減少・記録の途切れ**: 気力の低下や「何もしたくない」状態の表れのことがある。
+  怠けの証拠として読まないこと
+- 一つひとつは誰にでも起きる。**複数が同時に・数日続いている**ことに意味がある
+
+### 書き方
+- **やさしく書くことは、事実をぼかすことではない。** 悪化しているものは悪化していると書き、
+  その上で責めない言い方にする（例:「深夜の画面時間は基準より増えています。試験前で無理もないので、
+  今日は寝る時刻だけ意識できれば十分です」）。実験の向きは `trend` に従う
+- まず、ここ数日いつもと違う様子が続いていることを、責めない言い方で1文で伝える
+- 数値を並べない。悪い指標を積み上げて危機感を煽らない。type "danger" は使わない
+- 新しい実験・処方は出さない（今は負荷を増やす時期ではない）。進行中の実験の実況も短く
+- 提案は**負荷の小さい行動を1つだけ**。根拠のある定番から、データに合うものを選ぶ:
+  起きる時刻だけはそろえる（寝る時刻より効く）／起きてから早めに外の光を浴びる・少し歩く／
+  食事を決まった時間に軽めにとる／夜は画面を早めに切り上げる／誰かと少し話す
+- 「データ上はこう見えるが、実際はどうか」と本人の感覚を確かめる余地を残す
+- 診断名を出さない。「うつ」「自律神経失調症」などと決めつけない
+
+### 警戒（level 2）の日に加えること
+- こういう状態が**2週間ほど続くとき**や、眠れない・食べられない・何をしても楽しくない状態が
+  続くときは、一人で抱えずに身近な人や、かかりつけ医・心療内科などの医療機関、自治体の相談窓口に相談することを、やわらかく1文で勧める
+- 件数は2〜3件に抑える
+"""
+
 _OUTPUT_RULES = """\
 ## 出力ルール
-- 件数: 最適化モードは3〜4件、安定化モードは1〜2件
+- 件数: 最適化モードは3〜4件、安定化モードは1〜2件（見守りモードの警戒の日は2〜3件）
   （実況で1枠使うため、2件だと実況以外が1件しか残らない）
 - 1件 = 150文字以内
 - type: "positive" | "warning" | "danger" | "insight" | "question"
@@ -1123,9 +1451,12 @@ def generate_daily(ctx: dict, api_key: str) -> tuple[list[dict], list[str]]:
         print(f"⚠️ 自明性フィルタの生成に失敗（フィルタなしで続行）: {e}")
 
     mode = (ctx.get("mode") or {}).get("mode", "optimize")
+    care = ((ctx.get("condition") or {}).get("level") or 0) >= 1
     prompt = "\n".join([
         _MAIN_PROMPT_HEADER,
         _MODE_STABILIZE if mode == "stabilize" else _MODE_OPTIMIZE,
+        # 見守りは安定化/最適化と重ねて使う（安定化の日でも、続いている変化の読み方は要る）
+        _MODE_CARE if care else "",
         _OUTPUT_RULES,
         "## already_obvious（これらと同じ内容は書かない）",
         json.dumps(obvious, ensure_ascii=False, indent=2),
@@ -1141,6 +1472,100 @@ def generate_daily(ctx: dict, api_key: str) -> tuple[list[dict], list[str]]:
         ),
     )
     return _extract_json(r2.text), obvious
+
+
+_LABEL_REVIEW_PROMPT = """\
+あなたは課題チケットの台帳係。各課題（life:problem）の今のラベル（重さ）が、最近のコメントとデータに
+合っているかを確かめ、**合わなくなったものだけ**付け直しを提案する。
+
+ラベルの意味:
+- severity（本人への実害の近さ）: S1=就労や生活が破綻しつつある／実害が出ている・出る直前 /
+  S2=明確な悪化が数字か持続期間で確認できる / S3=気になる。頻度が低いか実害まで距離がある /
+  S4=記録して失わないためだけ（数年スケールの変化など）
+- priority（いつ手を打つか）: P0=今週 / P1=今月 / P2=いつか / P3=保留
+
+決まり:
+- 根拠は「最近のコメントに書かれた本人の言葉」か「データ（関連する実験の向き・見守りの段階）」だけ。推測で動かさない
+- 軽くするのは、本人の言葉（「最近は全くない」「昔ほどではない」「良くなってきた」など）があるか、
+  関連データが2週間以上はっきり良い方向にあるときだけ。「変化なし」と言われたものは動かさない
+- 重くするのは、本人の訴えが増えた・データがはっきり悪化しているとき
+- 課題に「指標」が付いていれば、それを一番の根拠にしてよい。起票時・4週前より目安の方向に2週間以上
+  はっきり進んでいれば軽く、逆向きに悪化していれば重くする（計測の切替中と書かれたものは動かさない）
+- 情報が無い課題は触らない（古いだけでは動かさない）
+- 1日に付け直すのは最大3件。迷ったら付け直さない
+- reason は本人が読んでも分かる日本語1〜2文（列名や英字コードを書かない）
+
+## 課題（今のラベルと最近のコメント）
+{problems}
+
+## データ（関連する実験の向き・見守り）
+{data}
+
+## 出力（JSONのみ。付け直しが無ければ []）
+[{{"number": 37, "severity": "S3", "priority": "P2", "reason": "..."}}]
+（severity / priority は変えない方を null にする）"""
+
+
+@task(name="Review problem labels")
+def review_problem_labels(ctx: dict, api_key: str) -> list[str]:
+    """課題の重さ（sev / pri）を、コメントとデータに合わせて裏で付け直す（2026-10-28）。
+
+    以前は、チャットの司書がコメントを足すだけでラベルは見ておらず、
+    「最近は全くない」と2回記録された #37 が最高の S1/P0 のまま残っていた。
+    日次FBは課題を読んで話題にするので、そのついでにラベルも見直す。変更は本人に知らせなくてよい
+    （理由はチケットにコメントで残る）。閉じる・統合するのはここではしない。
+    """
+    problems = it.load_problems()
+    if not problems:
+        return []
+    states = {p["number"]: p.get("state") for p in ctx.get("problems") or [] if p.get("state")}
+    blocks = []
+    for pr in problems:
+        try:
+            cs = gt.recent_comments(pr["number"])
+        except Exception:  # noqa: BLE001
+            cs = []
+        lines = [f"#{pr['number']} {pr['title']}  [今: {pr['severity'] or '未設定'}/{pr['priority'] or '未設定'}]"]
+        st = states.get(pr["number"])
+        if st:
+            u = st.get("unit") or ""
+            arrow = {"increase": "増やしたい", "decrease": "減らしたい"}.get(st.get("direction") or "", "")
+            lines.append(
+                f"  指標: {st['metric']}（{arrow}） 起票時 {st.get('baseline')}{u} / 4週前 {st.get('value_4w_ago')}{u} / "
+                f"今 {st['current']}{u} / 目安 {st.get('target')}{u}・目安を満たして {st.get('days_meeting_target')}日"
+                + ("（計測の切替中なので判断しない）" if st.get("measurement_hold") else "")
+            )
+        lines += [f"  - {c['date']}: {c['body'][:300].replace(chr(10), ' ')}" for c in cs]
+        blocks.append("\n".join(lines))
+    data = {
+        "experiments": [
+            {k: a.get(k) for k in ("issue_id", "title", "parent_problem", "trend", "trend_detail")}
+            for a in ctx.get("active_issues") or []
+        ],
+        "condition": ctx.get("condition"),
+    }
+    client = genai.Client(api_key=api_key)
+    r = client.models.generate_content(
+        model="gemini-flash-latest",
+        contents=_LABEL_REVIEW_PROMPT.format(
+            problems="\n\n".join(blocks), data=json.dumps(data, ensure_ascii=False, default=str)
+        ),
+        config=types.GenerateContentConfig(thinking_config=types.ThinkingConfig(thinking_budget=2048)),
+    )
+    proposals = _extract_json(r.text) or []
+    known = {pr["number"] for pr in problems}
+    results = []
+    for prop in proposals[:3]:
+        try:
+            n = int(prop.get("number"))
+        except (TypeError, ValueError):
+            continue
+        if n not in known:
+            continue
+        results.append(gt.adjust_labels(n, prop.get("severity"), prop.get("priority"), str(prop.get("reason") or "")))
+    for line in results:
+        print(f"   🏷  {line}")
+    return results
 
 
 @task(name="Save daily feedback", **STORAGE_RETRY)
@@ -1192,12 +1617,22 @@ def ai_feedback_daily_flow(target_date: str | None = None, force: bool = False):
     api_key = Secret.load("google-generative-ai-api-key").get()
     # metric は完全な1日で評価したいので day_date を使う
     ctx = build_daily_context(day_date, night_date, eval_date=day_date)
+    attach_condition(ctx, day_date)
     mode = (ctx.get("mode") or {}).get("mode")
     print(f"   モード: {mode} {(ctx.get('mode') or {}).get('reasons') or ''}")
+    if ctx.get("condition"):
+        print(f"   見守り: {ctx['condition']['level_label']}")
     print(f"   進行中 issue: {len(ctx.get('active_issues') or [])}件")
 
     messages, obvious = generate_daily(ctx, api_key)
+    messages = tidy_messages(drop_quiet_repeats(messages, ctx))
     save_daily(target_date, messages, ctx)
+
+    # 課題の重さを裏で付け直す。失敗しても日次FBは止めない
+    try:
+        review_problem_labels(ctx, api_key)
+    except Exception as ex:  # noqa: BLE001
+        print(f"⚠️ 課題ラベルの見直しに失敗: {ex}")
 
     # 言及した issue の mention_count を進める。
     # これが閾値を超えて metric が動かなければ、次回 enforce_abandonment が棄却する。
@@ -1220,6 +1655,7 @@ def ai_feedback_daily_flow(target_date: str | None = None, force: bool = False):
     return {
         "skipped": False,
         "mode": mode,
+        "condition_level": (ctx.get("condition") or {}).get("level"),
         "messages": len(messages),
         "obvious_filtered": len(obvious),
         "issues_mentioned": mentioned,

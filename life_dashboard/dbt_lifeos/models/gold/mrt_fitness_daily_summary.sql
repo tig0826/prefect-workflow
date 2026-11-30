@@ -15,9 +15,9 @@
 -- 安静時心拍・カロリー収支の7日平均も同じ壊れ方をしていた。
 -- 読み込みは 14+6 日前から、出力は 14 日分だけにして、窓が常に7日そろうようにする。
 -- 過去分を直すには一度だけ --full-refresh が必要（incremental は14日分しか作り直さない）。
--- reprocess_days は他モデルと同じ var で上書きできる。gold には既定で 7 が渡るが、
--- 従来どおり最低14日は作り直す。
-{% set reprocess_days = [var('reprocess_days', 14) | int, 14] | max %}
+-- reprocess_days は他モデルと同じ var で上書きできる（10分ごとは2、1日1回は7。2026-11-19）。
+-- 7日平均は読み込みを6日余分に取っているので、作り直す範囲を短くしても正しく出る。
+{% set reprocess_days = var('reprocess_days', 14) | int %}
 {% set lookback_days = reprocess_days + 6 %}
 
 -- 1. Fitbitの日次サマリー（詳細データと体重をすべて取得）
@@ -68,7 +68,7 @@ fitbit_activities_aggregated AS (
         SUM(duration_sec) AS total_duration_sec,
         SUM(steps) AS total_steps,
         SUM(calories) AS total_calories
-    FROM {{ ref('fitbit_activity') }}
+    FROM {{ ref('int_fitbit_activity_dedup') }}  -- 重複をまとめたもの（2026-11-08）
     {% if is_incremental() %}
     -- 直近14日分を再計算してマージ（7日平均のために6日余分に読む）
     WHERE CAST(dt AS DATE) >= date_add('day', -{{ lookback_days }}, current_date)
@@ -82,8 +82,8 @@ fitbit_activities AS (
         ARRAY_JOIN(ARRAY_AGG(
             '[' || activity_name || '] ' || 
             CAST(ROUND(total_duration_sec / 60.0) AS VARCHAR) || 'm (' || 
-            CAST(total_steps AS VARCHAR) || ' steps, ' || 
-            CAST(total_calories AS VARCHAR) || 'kcal)'
+            COALESCE(CAST(total_steps AS VARCHAR), '?') || ' steps, ' || 
+            COALESCE(CAST(total_calories AS VARCHAR), '?') || 'kcal)'
             ORDER BY total_duration_sec DESC -- 運動時間が長い順に並べる
         ), ' || ') AS activity_logs_str
     FROM fitbit_activities_aggregated

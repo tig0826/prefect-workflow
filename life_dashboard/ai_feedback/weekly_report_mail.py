@@ -337,12 +337,12 @@ def render_html(rep: dict, base_url: str, chart_ids: list[str]) -> str:
     )
 
 
-def build_message(rep: dict, base_url: str, address: str) -> MIMEMultipart:
+def build_message(rep: dict, base_url: str, address: str, to_addr: str | None = None) -> MIMEMultipart:
     charts = render_charts(rep)
     msg = MIMEMultipart("related")
     msg["Subject"] = f"週次レポート {_md(rep['weekStart'])}〜{_md(rep['weekEnd'])}"
     msg["From"] = address
-    msg["To"] = address
+    msg["To"] = to_addr or address
     alt = MIMEMultipart("alternative")
     alt.attach(MIMEText(
         f"週次レポート {rep['weekStart']}〜{rep['weekEnd']}\n{base_url}/report?week_end={rep['weekEnd']}\n"
@@ -375,11 +375,15 @@ def send_weekly_report_mail(week_end: str | None = None) -> str:
     base_url = (Variable.get("life_dashboard_url", default=None) or DEFAULT_URL).rstrip("/")
 
     rep = fetch_report(base_url, week_end)
-    msg = build_message(rep, base_url, address)
+    # 宛先は別に指定できる（Variable report_mail_to）。送信元と同じアドレス宛てだと Gmail が
+    # 「自分に送った控え」とみなして受信トレイに出さず、送信済みにだけ入れるため（2026-10-12 実際に起きた）。
+    # kmhrtkr+report@gmail.com のような + 付きの別名にすると受信メールとして扱われる
+    to_addr = Variable.get("report_mail_to", default=None) or address
+    msg = build_message(rep, base_url, address, to_addr)
     with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=60) as s:
         s.login(address, password)
         s.send_message(msg)
-    print(f"📧 週次レポートを送信: {rep['weekStart']}〜{rep['weekEnd']} → {address}")
+    print(f"📧 週次レポートを送信: {rep['weekStart']}〜{rep['weekEnd']} → {to_addr}")
     return rep["weekEnd"]
 
 

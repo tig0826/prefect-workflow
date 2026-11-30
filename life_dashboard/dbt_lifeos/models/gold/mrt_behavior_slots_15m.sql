@@ -54,7 +54,7 @@ events AS (
     {% endif %}
 ),
 
-overlaps AS (
+slot_overlaps AS (
     SELECT
         s.time_slot_jst,
         s.time_slot_end_jst,
@@ -70,7 +70,7 @@ overlaps AS (
 
 sub_aggregated AS (
     SELECT time_slot_jst, time_slot_end_jst, cat_main, cat_sub, priority, SUM(overlap_sec) AS sub_overlap_sec
-    FROM overlaps
+    FROM slot_overlaps
     WHERE overlap_sec > 0
     GROUP BY 1,2,3,4,5
 ),

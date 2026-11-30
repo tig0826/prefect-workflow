@@ -328,14 +328,15 @@ def send_monthly_mail(month: str, analysis: dict) -> None:
     msg = MIMEMultipart("alternative")
     msg["Subject"] = f"長期の振り返り（{month} まで）"
     msg["From"] = address
-    msg["To"] = address
+    # 宛先は別に指定できる（weekly_report_mail.py の send_weekly_report_mail を参照）
+    msg["To"] = Variable.get("report_mail_to", default=None) or address
     link = f"{_base_url()}/trends"
     msg.attach(MIMEText(f"長期の振り返り（{month} まで）\n{link}", "plain", "utf-8"))
     msg.attach(MIMEText(render_monthly_html(month, analysis, link), "html", "utf-8"))
     with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=60) as s:
         s.login(address, password)
         s.send_message(msg)
-    print(f"📧 月次の振り返りを送信 → {address}")
+    print(f"📧 月次の振り返りを送信 → {msg['To']}")
 
 
 @flow(name="AI Feedback Monthly", log_prints=True)

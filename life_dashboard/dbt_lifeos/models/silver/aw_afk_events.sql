@@ -18,6 +18,10 @@
 ) }}
 
 {% set reprocess_days = var('reprocess_days', 14) %}
+-- ★2026-11-10: 会社の新しい PC（A1103042）★ 旧 PC（A1002995）は 11/5 で故障。
+-- データが届くまで bronze の外部テーブルが無いので、ある時だけ読む（無いテーブルを読むと build 全体が落ちる）。
+-- 届き始めたら aw_flow が外部テーブルを作り、ここが自動で読み始める（reprocess_days の範囲で過去分も入る）。
+{% set work_pc2 = load_relation(source('hive_life_bronze', 'aw_afk_a1103042_external')) if execute else none %}
 
 WITH raw_mac_personal AS (
     SELECT CAST(id AS BIGINT) AS source_event_id, 'aw_afk_tignomacbook_pro_external' AS source_table, dt AS source_dt,
@@ -37,6 +41,17 @@ raw_mac_work AS (
     WHERE "timestamp" IS NOT NULL AND id IS NOT NULL
       {% if is_incremental() %} AND dt >= date_format(date_add('day', -{{ reprocess_days }}, current_date), '%Y-%m-%d') {% endif %}
 ),
+{% if work_pc2 %}
+raw_work_pc2 AS (
+    SELECT CAST(id AS BIGINT) AS source_event_id, 'aw_afk_a1103042_external' AS source_table, dt AS source_dt,
+           'a1103042' AS hostname, 'work_pc_2026' AS device_model, 'work' AS usage_type, CAST(NULL AS VARCHAR) AS os_type,
+           CAST(from_iso8601_timestamp(CAST("timestamp" AS VARCHAR)) AT TIME ZONE 'Asia/Tokyo' AS TIMESTAMP) AS afk_start_time_jst,
+           CAST(duration AS DOUBLE) AS duration_sec, element_at(data, 'status') AS afk_status
+    FROM {{ source('hive_life_bronze', 'aw_afk_a1103042_external') }}
+    WHERE "timestamp" IS NOT NULL AND id IS NOT NULL
+      {% if is_incremental() %} AND dt >= date_format(date_add('day', -{{ reprocess_days }}, current_date), '%Y-%m-%d') {% endif %}
+),
+{% endif %}
 raw_windows_gaming AS (
     SELECT CAST(id AS BIGINT) AS source_event_id, 'aw_afk_desktop_o8tfag0_external' AS source_table, dt AS source_dt,
            'DESKTOP-O8TFAG0' AS hostname, 'windows_pc' AS device_model, 'gaming' AS usage_type, 'Windows' AS os_type,
@@ -49,6 +64,7 @@ raw_windows_gaming AS (
 merged AS (
     SELECT * FROM raw_mac_personal UNION ALL
     SELECT * FROM raw_mac_work UNION ALL
+    {% if work_pc2 %}SELECT * FROM raw_work_pc2 UNION ALL{% endif %}
     SELECT * FROM raw_windows_gaming
 ),
 

@@ -6,6 +6,7 @@ import re
 import time
 from datetime import date, datetime
 from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import urlparse
 
 import requests
 from requests.adapters import HTTPAdapter
@@ -14,6 +15,24 @@ from bs4 import BeautifulSoup, Tag
 
 # ロガーの設定: スクリプトの動作状況を記録する
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
+
+
+class AskenVerificationRequired(Exception):
+    """
+    パスワードでログインした後、ログイン済みの画面でもログインフォームでもない画面が出た。
+    2026-11 から、あすけんは見慣れない端末のログインにメールの確認コードを求めるため、
+    その画面とみなす。自動では先に進めないので、人が cookie を入れ直すまで止める。
+    page_html は入力値とメールアドレスを伏せた画面のHTML（作りを調べる用）。
+    """
+
+    def __init__(self, message: str, page_url: str = "", page_html: str = ""):
+        super().__init__(message)
+        self.page_url = page_url
+        self.page_html = page_html
+
+
+class AskenSessionExpired(Exception):
+    """データ取得中にログイン画面へ戻された（cookie のセッションが切れた）。"""
 
 
 class AskenScraper:
@@ -33,13 +52,14 @@ class AskenScraper:
         "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
     )
 
-    def __init__(self, email: str, password: str):
+    def __init__(self, email: str, password: str, cookies: Optional[List[Dict[str, Any]]] = None):
         """
         Scraperを初期化する。
 
         Args:
             email: あすけんのログインメールアドレス。
             password: ログインパスワード。
+            cookies: 前回保存した cookie（export_cookies() の形式）。あればまずこれで入る。
         """
         if not email or not password:
             raise ValueError("メールアドレスとパスワードは必須です。")
@@ -57,6 +77,79 @@ class AskenScraper:
         self.session.mount("https://", adapter)
         self.session.headers.update({"User-Agent": self.USER_AGENT})
         self._is_logged_in = False
+        if cookies:
+            self.load_cookies(cookies)
+
+    # ---- cookie の保存・復元 -------------------------------------------------
+    # 毎回まっさらな状態からパスワードでログインすると、あすけん側からは
+    # 「見慣れない端末からのログイン」に見え、確認コードのメールが飛ぶ。
+    # cookie を保存して使い回し、パスワードでのログインは cookie が切れたときだけにする。
+
+    def load_cookies(self, cookies: List[Dict[str, Any]]) -> None:
+        for c in cookies:
+            self.session.cookies.set(
+                c["name"],
+                c["value"],
+                domain=c.get("domain"),
+                path=c.get("path") or "/",
+                expires=c.get("expires"),
+                secure=bool(c.get("secure", False)),
+            )
+
+    def export_cookies(self) -> List[Dict[str, Any]]:
+        return [
+            {
+                "name": c.name,
+                "value": c.value,
+                "domain": c.domain,
+                "path": c.path,
+                "expires": c.expires,
+                "secure": c.secure,
+            }
+            for c in self.session.cookies
+        ]
+
+    @staticmethod
+    def _is_login_url(url: str) -> bool:
+        # 未ログインで /wsp/* に行くと /login/?to=... へリダイレクトされる（2026-11-30 確認）
+        return urlparse(url).path.startswith("/login")
+
+    def check_session(self) -> bool:
+        """今の cookie でログイン済みの画面が開けるかを確かめる（パスワードは送らない）。"""
+        response = self.session.get(f"{self.BASE_URL}/wsp/advice")
+        response.raise_for_status()
+        self._is_logged_in = not self._is_login_url(response.url)
+        return self._is_logged_in
+
+    def ensure_login(self) -> str:
+        """
+        ログイン済みの状態にする。cookie で入れればそれを使い、だめなときだけパスワードで入る。
+        戻り値: "already" / "cookie" / "password"（どの方法で入ったか）
+        """
+        if self._is_logged_in:
+            return "already"
+        if len(self.session.cookies) and self.check_session():
+            logging.info("保存済みの cookie でログインできました。")
+            return "cookie"
+        logging.info("cookie では入れなかったため、パスワードでログインします。")
+        self.login()
+        return "password"
+
+    def _sanitize_html(self, html: str) -> str:
+        """記録用に、入力欄の値・メールアドレス・長いインラインスクリプトを伏せる。"""
+        soup = BeautifulSoup(html, "html.parser")
+        for tag in soup.find_all("input"):
+            if tag.has_attr("value"):
+                tag["value"] = "***"
+        for tag in soup.find_all("textarea"):
+            tag.string = "***"
+        for tag in soup.find_all("script"):
+            if tag.string and len(tag.string) > 2000:
+                tag.string = tag.string[:2000] + "\n/* ...省略... */"
+        text = str(soup)
+        if self.email:
+            text = text.replace(self.email, "***@***")
+        return text
 
     def _build_login_payload(self) -> Dict[str, str]:
         """ログインページを解析し、POSTリクエスト用のペイロードを構築する。"""
@@ -93,8 +186,9 @@ class AskenScraper:
             payload["CustomerMember[email]"] = self.email
             payload["CustomerMember[passwd_plain]"] = self.password
             # autologin は hidden(0) と checkbox(1) が同名で二重にある。
-            # 自動ログインは使わないので未チェック相当の 0 に固定する。
-            payload["CustomerMember[autologin]"] = "0"
+            # 2026-11: cookie を保存して使い回すため、「ログインしたままにする」
+            # にチェックした相当の 1 を送る（長く使える cookie をもらうため）。
+            payload["CustomerMember[autologin]"] = "1"
 
             logging.info("ログインペイロードの構築に成功。")
             return payload
@@ -131,8 +225,17 @@ class AskenScraper:
             # ログアウトリンク(/login/logout)を持つ。未認証だとログインフォームに戻る。
             html = response.text
             if 'class="logged-in"' not in html and "/login/logout" not in html:
-                raise PermissionError(
-                    "ログインに失敗しました。認証情報が間違っているか、サイトの仕様が変更された可能性があります。"
+                if "CustomerMember[passwd_plain]" in html:
+                    # ログインフォームに戻された = 認証情報が通らなかった
+                    raise PermissionError(
+                        "ログインに失敗しました。認証情報が間違っているか、サイトの仕様が変更された可能性があります。"
+                    )
+                # ログイン済みでもログインフォームでもない画面 = 確認コードの画面とみなす。
+                # ここで再試行すると確認メールが何通も飛ぶので、呼び出し側で止める。
+                raise AskenVerificationRequired(
+                    f"ログイン後に確認の画面が出ました（{response.url}）。確認コードが必要とみられます。",
+                    page_url=response.url,
+                    page_html=self._sanitize_html(html),
                 )
 
             self._is_logged_in = True
@@ -235,7 +338,7 @@ class AskenScraper:
         # -----------------------------------
 
         if not self._is_logged_in:
-            self.login()
+            self.ensure_login()
 
         date_str = target_date.strftime("%Y-%m-%d")
         comment_url = f"{self.BASE_URL}/wsp/comment/{date_str}"
@@ -246,12 +349,19 @@ class AskenScraper:
             logging.info(f"{date_str} のカレンダーページにアクセス中...")
             comment_response = self.session.get(comment_url)
             comment_response.raise_for_status()
+            if self._is_login_url(comment_response.url):
+                # ログイン画面を解析すると「記録なし」として空データを保存してしまうので止める
+                self._is_logged_in = False
+                raise AskenSessionExpired(f"{date_str}: ログイン画面へ戻されました（セッション切れ）。")
             time.sleep(1)
 
             # 次に `advice` ページにアクセスして、その日付のサマリーデータを取得
             logging.info("アドバイスページからサマリーを取得中...")
             advice_response = self.session.get(advice_url)
             advice_response.raise_for_status()
+            if self._is_login_url(advice_response.url):
+                self._is_logged_in = False
+                raise AskenSessionExpired(f"{date_str}: ログイン画面へ戻されました（セッション切れ）。")
 
             # commentページのHTMLから食事記録を、adviceページのHTMLからサマリーを取得
             comment_soup = BeautifulSoup(comment_response.text, "html.parser")

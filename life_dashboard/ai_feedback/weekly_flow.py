@@ -558,8 +558,15 @@ severity/priority 順に並んでいます。課題だけ起票されて仮説�
   （`current_date` は使わない。セッションTZで日付がずれる）
 - **`baseline_value` と `metric_sql` の集計基準を必ず揃えること。**
   日々のノイズを避けるため **7日平均**を推奨する。例:
-  `... WHERE d BETWEEN DATE '{{eval_date}}' - INTERVAL '6' DAY AND DATE '{{eval_date}}'` の合計を 7.0 で割る。
+  `SELECT AVG(x) FROM ... WHERE d BETWEEN DATE '{{eval_date}}' - INTERVAL '6' DAY AND DATE '{{eval_date}}' AND x IS NOT NULL`
   baseline を7日平均で出したのに metric_sql が単日を返すと、進捗がノイズで誤読される
+- **平均はデータがある日だけで出すこと（`SUM(...) / 7.0` は使わない）。**
+  記録が無い日・ウォッチをほとんど着けていない日が「0」や「少ない日」として平均を動かし、
+  計測の欠けを改善・悪化と読んでしまう（2026-11: 座位時間・夕食カロリーで実際に起きた）。
+  ウォッチ由来の値（歩数・座位・睡眠など）は装着していた日に絞る（`life_silver.fitbit_heartrate` の
+  1分値が18時間以上ある日: `date(timestamp_jst)` ごとに `count(*) >= 1080`）。歩数の少なさで絞らない
+  （家で過ごした日は本当に歩数が少ない）。
+  食事の値は、その食事の記録がある日に絞る（0kcal の日を入れない）
 - **閲覧先の実体（ドメイン名）は参照できない。** 逃避先が移動したことは
   cat_main / cat_sub の増減で述べれば十分で、移動先を名指しする必要はない
 - **症状ではなく原因に介入する。** 例: 主睡眠が短いから昼寝で補填している場合、

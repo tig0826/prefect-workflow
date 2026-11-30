@@ -154,7 +154,20 @@ def parse_metric(body: str) -> dict:
         "target_direction": direction,
         "metric_sql": s.group(1).strip(),
         "mention_count": int(num("mention_count") or 0),
+        # 計測元の切替などで baseline を測り直した日（measurement_hold を解く印）
+        "rebaselined": kv.get("rebaselined") or None,
     }
+
+
+def _metric_kv(body: str) -> dict[str, str]:
+    """<!-- metric --> の中身を key: value の辞書で返す（parse_metric が見ない項目用）。"""
+    m = _METRIC_BLOCK.search(body or "")
+    kv: dict[str, str] = {}
+    for line in (m.group(1).splitlines() if m else []):
+        if ":" in line:
+            k, v = line.split(":", 1)
+            kv[k.strip()] = v.strip()
+    return kv
 
 
 def _set_metric_field(body: str, key: str, value: str) -> str:
@@ -203,6 +216,11 @@ def load_problems() -> list[dict]:
                 "priority": _label_value(i, "pri:"),
                 "size": _label_value(i, "size:"),
                 "status": _label_value(i, "status:") or "open",
+                "created_at": (i.get("created_at") or "")[:10],
+                # 課題の状態を表す指標（任意。2026-11-12）。書き方は仮説と同じ <!-- metric --> と ```sql。
+                # 無い課題は従来どおりコメントだけで判断する。
+                **parse_metric(i.get("body") or ""),
+                "close_suggested": _metric_kv(i.get("body") or "").get("close_suggested"),
             }
         )
     # S1 が先、次に P0
@@ -243,6 +261,7 @@ def load_active_hypotheses(statuses: tuple[str, ...] = ("open", "testing")) -> l
                 "parent": parents.get(i["number"]),
                 "action_candidate": parse_action_candidate(i.get("body") or ""),
                 "n_actions": _count_children(i),
+                "created_at": (i.get("created_at") or "")[:10],
                 **metric,
             }
         )
@@ -511,3 +530,79 @@ def set_baseline(number: int, value: float, note: str) -> None:
         {"body": _set_metric_field(body, "baseline", str(value))},
     )
     comment(number, note)
+
+
+# ─────────────────────────────────────────────────────────────
+# ラベル（重さ）の付け直し（2026-10-28）
+# ─────────────────────────────────────────────────────────────
+# 日次フローが、課題のコメントとデータを見て sev / pri を裏で付け直すために使う。
+# UI 側の lib/github-tickets.ts の adjustTicketLabels と同じ決まりにそろえている:
+#   ・理由は必ずコメントに残す
+#   ・軽くする（降格）のは、前回の sev 変更から MIN_DAYS_TO_DOWNGRADE 日以上空いているときだけ
+#     （一時的に楽になっただけで下げ、すぐ戻す、を繰り返さないため）
+SEV_RANK = {"S1": 1, "S2": 2, "S3": 3, "S4": 4}
+MIN_DAYS_TO_DOWNGRADE = 7
+
+
+def set_metric_fields(number: int, fields: dict[str, str], note: str) -> None:
+    """<!-- metric --> の複数項目をまとめて書き換え、理由をコメントに残す。"""
+    issue = _call(f"/repos/{REPO}/issues/{number}")
+    body = issue.get("body") or ""  # type: ignore[union-attr]
+    for k, v in fields.items():
+        body = _set_metric_field(body, k, v)
+    _call(f"/repos/{REPO}/issues/{number}", "PATCH", {"body": body})
+    comment(number, note)
+
+
+def recent_comments(number: int, n: int = 4) -> list[dict]:
+    rows = _call(f"/repos/{REPO}/issues/{number}/comments?per_page=100") or []
+    return [{"date": c["created_at"][:10], "body": (c.get("body") or "")[:600]} for c in rows[-n:]]  # type: ignore[index]
+
+
+def _days_since_sev_change(number: int) -> float:
+    import datetime as _dt
+
+    try:
+        events = _call(f"/repos/{REPO}/issues/{number}/timeline?per_page=100") or []
+    except Exception:  # noqa: BLE001
+        return 999.0
+    ts = [
+        e["created_at"] for e in events  # type: ignore[union-attr]
+        if e.get("event") in ("labeled", "unlabeled") and str((e.get("label") or {}).get("name", "")).startswith("sev:")
+    ]
+    if not ts:
+        return 999.0
+    last = max(_dt.datetime.fromisoformat(t.replace("Z", "+00:00")) for t in ts)
+    return (_dt.datetime.now(_dt.timezone.utc) - last).total_seconds() / 86400
+
+
+def adjust_labels(number: int, severity: str | None, priority: str | None, reason: str) -> str:
+    if not reason.strip():
+        return "変更なし: 理由が無い"
+    issue = _call(f"/repos/{REPO}/issues/{number}")
+    cur_sev = _label_value(issue, "sev:")  # type: ignore[arg-type]
+    cur_pri = _label_value(issue, "pri:")  # type: ignore[arg-type]
+    changes = []
+    if severity and severity in SEV_RANK and severity != cur_sev:
+        downgrade = cur_sev is not None and SEV_RANK[severity] > SEV_RANK.get(cur_sev, 0)
+        if downgrade and _days_since_sev_change(number) < MIN_DAYS_TO_DOWNGRADE:
+            return f"#{number}: severity を下げなかった（前回の変更から{MIN_DAYS_TO_DOWNGRADE}日未満）"
+        if cur_sev:
+            try:
+                _call(f"/repos/{REPO}/issues/{number}/labels/sev:{cur_sev}", "DELETE")
+            except Exception:  # noqa: BLE001
+                pass
+        _call(f"/repos/{REPO}/issues/{number}/labels", "POST", {"labels": [f"sev:{severity}"]})
+        changes.append(f"severity: {cur_sev or '未設定'} → {severity}")
+    if priority and priority in ("P0", "P1", "P2", "P3") and priority != cur_pri:
+        if cur_pri:
+            try:
+                _call(f"/repos/{REPO}/issues/{number}/labels/pri:{cur_pri}", "DELETE")
+            except Exception:  # noqa: BLE001
+                pass
+        _call(f"/repos/{REPO}/issues/{number}/labels", "POST", {"labels": [f"pri:{priority}"]})
+        changes.append(f"priority: {cur_pri or '未設定'} → {priority}")
+    if not changes:
+        return f"#{number}: 変更なし"
+    comment(number, f"**{' / '.join(changes)}**\n\n理由: {reason}\n\n日次フローが、コメントとデータから付け直した。")
+    return f"#{number} {' / '.join(changes)}"
