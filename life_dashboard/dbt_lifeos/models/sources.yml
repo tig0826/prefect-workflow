@@ -8,6 +8,9 @@ sources:
       - name: aw_afk_tignomacbook_pro_external
       - name: aw_window_a1002995_external
       - name: aw_afk_a1002995_external
+      # 2026-11-10: 会社の新しい PC。データが届くまでテーブルは無い（silver は読み飛ばす）
+      - name: aw_window_a1103042_external
+      - name: aw_afk_a1103042_external
       - name: aw_window_desktop_o8tfag0_external
       - name: aw_afk_desktop_o8tfag0_external
       - name: aw_android_test_external

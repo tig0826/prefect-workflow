@@ -26,10 +26,10 @@ from zoneinfo import ZoneInfo
 from prefect import flow, task
 
 from aw_exporter.aw_flow import (
-    REGISTERED_BUCKETS,
     bronze_prefix,
     bucket_to_table_name,
     events_to_jsonl,
+    registered_buckets,
     scrape_aw_data,
 )
 from common.retry_policy import STORAGE_RETRY
@@ -42,14 +42,14 @@ BRONZE_SCHEMA = "life_bronze"
 
 
 @task(name="Count bronze events per bucket/day", **STORAGE_RETRY)
-def fetch_bronze_counts(start: date, end: date) -> dict[tuple[str, str], int]:
+def fetch_bronze_counts(start: date, end: date, buckets: list[str]) -> dict[tuple[str, str], int]:
     """bronze の (バケット, dt) -> 件数 を1クエリでまとめて取る。
 
     未登録・未作成のテーブルは黙って飛ばす（初回実行時など）。
     """
     api = TrinoAPI(host="trino.mynet", port=80, user="tig", catalog="hive")
     existing = set()
-    for bucket in REGISTERED_BUCKETS:
+    for bucket in buckets:
         table = bucket_to_table_name(bucket)
         if api.table_exists(table, BRONZE_SCHEMA):
             existing.add((bucket, table))
@@ -88,7 +88,8 @@ def aw_reconcile_flow(lookback_days: int = 30, dry_run: bool = False):
     start = today - timedelta(days=lookback_days)
     print(f"🔍 突き合わせ対象: {start} 〜 {end} ({lookback_days}日, 今日は除外)")
 
-    bronze_counts = fetch_bronze_counts(start, end)
+    buckets = registered_buckets()
+    bronze_counts = fetch_bronze_counts(start, end, buckets)
     print(f"   bronze 側に {len(bronze_counts)} パーティション")
 
     filled: list[tuple[str, str, int, int]] = []   # bucket, dt, bronze件数, AW件数
@@ -106,7 +107,7 @@ def aw_reconcile_flow(lookback_days: int = 30, dry_run: bool = False):
             failed_days.append(d)
             continue
 
-        for bucket in REGISTERED_BUCKETS:
+        for bucket in buckets:
             aw_n = len(aw_data.get(bucket) or [])
             bronze_n = bronze_counts.get((bucket, dt_str), 0)
             if aw_n == bronze_n:

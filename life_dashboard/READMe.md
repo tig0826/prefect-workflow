@@ -467,6 +467,15 @@ bronze が更新されない限り効かない。
   `tig0826.github.io` を Search Console で所有確認して使っている
   （ページの実体は `tig0826/tig0826.github.io` リポジトリ）
 
+## 💻 ActivityWatch に端末を足すとき
+- aw_flow は aw.mynet の全バケットを bronze に保存するが、SQL から見えるのは `aw_exporter/aw_flow.py` で登録したものだけ
+- 登録するもの: `REGISTERED_BUCKETS`（または届く前なら `EXPECTED_HOSTS`）、`dbt_lifeos/models/sources.yml`、
+  silver の `aw_window_events` / `aw_afk_events` の CTE と UNION（`usage_type` が 'work' なら業務として数える）
+- データが届く前に登録すると、外部テーブルが作れず（場所が無い）、silver も無いテーブルを読んで落ちる。
+  `EXPECTED_HOSTS` は「aw-watcher-<種類>_<ID>」で始まるバケットを bronze から探して登録し（実際の名前は ID の後ろに
+  所属・氏名・機種が付いていた）、外部テーブル名は `aw_<種類>_<ID>_external` に固定する。silver は `load_relation` で有無を見てから読む
+- 2026-11-10: 会社の PC が A1002995（11/5 故障）→ A1103042 に交代。旧 PC の登録はそのまま残す（過去分のため）
+
 ## ⚠️ 落とし穴（実際に踏んだもの）
 
 ### incremental_strategy は merge を安易に使わない
