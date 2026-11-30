@@ -79,7 +79,9 @@ SELECT
     activity_name,
     start_time_jst,
     duration_sec,
-    steps,
+    -- GOOGLE_WEB_API の記録しか無いかたまりは、時間は使うが歩数は信用しない（不明にする）。
+    -- 11/15: 28分で6,379歩（1日の歩数 2,534歩より多い）
+    CASE WHEN source_rank = 1 THEN NULL ELSE steps END AS steps,
     COALESCE(NULLIF(calories, 0), grp_calories, calories) AS calories,
     distance,
     n_records

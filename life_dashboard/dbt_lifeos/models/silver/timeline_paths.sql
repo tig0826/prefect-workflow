@@ -26,8 +26,13 @@ exploded AS (
         wp
     FROM src
     CROSS JOIN UNNEST(CAST(json_parse(route_points_json) AS ARRAY(JSON))) AS t(wp)
-)
+),
 
+-- 同じ日の書き出しが重なって届くことがある（2026-11-21 分が2分違いで2ファイル、中身は同じ）。
+-- そのまま MERGE すると同じ waypoint_pk が2行入り、次の作り直しで
+-- MERGE_TARGET_ROW_MULTIPLE_MATCHES になってパイプラインが止まった（11/28）。
+-- waypoint_pk ごとに1行にしてから MERGE する。
+keyed AS (
 SELECT
     to_hex(md5(to_utf8(
         start_time || '|' || end_time || '|' ||
@@ -48,3 +53,12 @@ SELECT
     current_timestamp AT TIME ZONE 'Asia/Tokyo' AS transformed_at_jst
 FROM exploded
 WHERE json_extract_scalar(wp, '$.lat') IS NOT NULL
+)
+
+SELECT waypoint_pk, event_date_jst, segment_start_jst, segment_end_jst,
+       waypoint_time_jst, lat, lng, transformed_at_jst
+FROM (
+    SELECT keyed.*, row_number() OVER (PARTITION BY waypoint_pk ORDER BY waypoint_pk) AS rn
+    FROM keyed
+)
+WHERE rn = 1

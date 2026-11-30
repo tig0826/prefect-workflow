@@ -82,8 +82,8 @@ fitbit_activities AS (
         ARRAY_JOIN(ARRAY_AGG(
             '[' || activity_name || '] ' || 
             CAST(ROUND(total_duration_sec / 60.0) AS VARCHAR) || 'm (' || 
-            CAST(total_steps AS VARCHAR) || ' steps, ' || 
-            CAST(total_calories AS VARCHAR) || 'kcal)'
+            COALESCE(CAST(total_steps AS VARCHAR), '?') || ' steps, ' || 
+            COALESCE(CAST(total_calories AS VARCHAR), '?') || 'kcal)'
             ORDER BY total_duration_sec DESC -- 運動時間が長い順に並べる
         ), ' || ') AS activity_logs_str
     FROM fitbit_activities_aggregated
