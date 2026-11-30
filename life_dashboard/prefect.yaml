@@ -234,12 +234,14 @@ deployments:
     entrypoint: common/compaction_flow.py:iceberg_compaction_flow
     work_pool: *common_work_pool
     schedules:
-      # 月〜土 03:00 JST: optimize のみ（軽量・約10分、MinIO負荷なし）。
-      # expire_snapshots / remove_orphan_files は MinIO-on-NFS では初回catch-upが
-      # 激重（12h事件）なので日次から除外し、週次 deep に集約。
+      # 月〜土 03:00 JST: optimize（約10〜20分）＋ 予算内（約2h）の reclaim。
+      # 以前は reclaim を週1（日曜の deep）だけにしていたが、週に約5万版増えるのに対して
+      # 週1回の2.5時間では約1万版しか消せず、iceberg バケットが 6.6TiB まで膨らんだ（2026-11-19）。
+      # reclaim は表ごと・段ごとに進み具合を残すので、毎晩続きから進む。
       - cron: "0 3 * * 1-6"
         timezone: "Asia/Tokyo"
-    parameters: {}
+    parameters:
+      reclaim: true
     enforce_parameter_schema: true
 
   # 溜まった古い版（snapshot）を一度に片付ける手動 flow。スケジュールなし。夜間に1回だけ回す想定。
@@ -248,6 +250,23 @@ deployments:
     tags: *common_tags
     entrypoint: common/compaction_flow.py:iceberg_reclaim_catchup_flow
     work_pool: *common_work_pool
+    parameters: {}
+    enforce_parameter_schema: false
+
+  # 古い Iceberg 管理ファイル（metadata.json）を、一覧を取らずに少しずつ消す（2026-11-20）。
+  # 毎晩 0:30 から最大5時間。ほかの flow が動いている間は待ち、続きは翌晩。全部消し終わったら止めてよい。
+  # 夜の実行は、手動の試し（limit_tables=1, max_files=100, dry_run=false）で問題が無いのを確かめてから active: true にする。
+  - name: life_iceberg_metadata_purge
+    tags: *common_tags
+    entrypoint: common/metadata_purge_flow.py:metadata_purge_flow
+    work_pool: *common_work_pool
+    schedules:
+      - cron: "30 0 * * *"
+        timezone: "Asia/Tokyo"
+        active: false
+        parameters:
+          dry_run: false
+          max_hours: 5
     parameters: {}
     enforce_parameter_schema: false
 

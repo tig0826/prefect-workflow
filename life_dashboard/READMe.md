@@ -387,6 +387,20 @@ bronze が更新されない限り効かない。
 - Google Health API はときどき 503 を返す。`_urlopen_with_retry` が 429/5xx を最大3回取り直し、
   それでも取れなかった型は前回保存した値を残す（null で上書きしない）。一時的な失敗だけなら flow は Failed にしない
 
+### iceberg バケットが 6.7TiB になった本当の原因（2026-11-20）
+- データ本体は全表で約13GB（今の版が使っているのは0.4GB）。容量のほとんどは古い管理ファイル（metadata.json）
+- Iceberg は書き込みのたびに「全部の版の一覧」を書いた metadata.json を新しく作る。版が1万前後たまった表では1個10〜20MB。
+  10分ごとの書き込みで、表ごとに2〜3万個たまっていた（既定では古い metadata.json を消さない）
+- expire_snapshots は metadata.json を消さない。消えるのは remove_orphan_files か、下の設定を付けたときだけ
+- Trino 484 に上げて、全表に `delete_after_commit_enabled = true, max_previous_versions = 10` を付けた（476 では付けられない）。
+  付けた瞬間に一覧に載っていた約90個が消え、以後は書き込みのたびに一番古いものが消える。付いていない表には毎晩の compaction が付け直す
+- 設定前に一覧から外れていた古い metadata.json（表ごとに約2万個）は自動では消えない。手動 flow `life_iceberg_metadata_purge`（common/metadata_purge_flow.py）で一度だけ消す（通し番号が metadata-log の一番古いものより前・24時間以上前のものだけ）
+
+### Iceberg の掃除が1表も終わらない問題（2026-11-18）
+- 2万版ある表は、60/45/30/21/14日の段階でも1段に数時間かかり、週次の3時間で1表も終わらず記録も残らなかった
+  （11/14: aw_window_events 21,952版で timeout。`iceberg_reclaim_state` は一度も作られていなかった）
+- 今は一番古い版から5日ずつ消し、段の合間に締め切りを確かめて自分で止まる。途中まででも記録して後ろに回す
+
 ### 運動の記録は重複して届く（2026-11-08）
 - 切替前の Fitbit でも、同じ散歩が別の logId で2〜3件入っていた（2,334件のうち実体は374件）
 - Google Health では出どころ違いで届く: FITBIT（ウォッチ）/ HEALTH_CONNECT（スマホの Google Fit）/

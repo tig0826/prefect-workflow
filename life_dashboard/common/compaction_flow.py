@@ -10,6 +10,7 @@ are intentionally excluded: they hold non-Iceberg external tables that don't
 support EXECUTE optimize.
 """
 import logging
+import time
 from prefect import flow, task
 from common.retry_policy import STORAGE_RETRY
 from common.trino_api import TrinoAPI
@@ -129,6 +130,8 @@ RECLAIM_BUDGET_SECONDS = 9000                   # 2.5h。3h の timeout より�
 CATCHUP_TIMEOUT_SECONDS = 8 * 3600
 # 段階的に縮める保持期間（日）。最後は RETENTION（7d）
 STEP_RETENTION_DAYS = [60, 45, 30, 21, 14]
+STEP_DAYS = 5                                   # 版の多い表は、一番古い版から5日ずつ消す
+RETENTION_DAYS = 7                              # RETENTION と同じ日数
 ORPHAN_RESERVE_SECONDS = 5400                   # 残り時間がこれ未満なら orphan 削除は次回に回す（数時間かかる表がある）
 MANY_SNAPSHOTS = 1500                           # これを超える表は段階的に expire する
 
@@ -167,25 +170,49 @@ def reclaim_table(schema: str, table: str, snapshots: int) -> bool:
 
     消えるのは RETENTION より古い「版」と、どの版からも参照されないファイルだけで、今のデータは変わらない。
     """
-    return expire_table(schema, table, snapshots) and (remove_orphans(schema, table) or True)
+    return expire_table(schema, table, snapshots) == "done" and (remove_orphans(schema, table) or True)
 
 
-def expire_table(schema: str, table: str, snapshots: int) -> bool:
-    """古い版を消す（版が多ければ段階的に）。"""
+def _oldest_snapshot_age_days(schema: str, table: str) -> int | None:
+    try:
+        df = TRINO.execute_query(
+            f'SELECT date_diff(\'day\', min(committed_at), current_timestamp) AS d FROM "{schema}"."{table}$snapshots"'
+        )
+        return int(df.iloc[0]["d"])
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def expire_table(schema: str, table: str, snapshots: int, deadline: float | None = None) -> str:
+    """古い版を消す。返り値: "done"（RETENTION まで消した）/ "partial"（時間切れで途中まで）/ "skipped"。
+
+    ★2026-11-18: 段階を細かくした★ 以前は 60/45/30/21/14日の5段階で、2万版ある表は1段で数時間かかり、
+    3時間の timeout の中で1表も終わらなかった（11/14: aw_window_events 21,952版で打ち切り、記録も残らず）。
+    今は一番古い版から STEP_DAYS 日ずつ消し、段の合間に締め切り（deadline）を確かめて自分で止まる。
+    消した分は段ごとに確定するので、途中で止まっても次回はその続きから軽くなる。
+    """
     rel = f'"{schema}"."{table}"'
     if snapshots > MANY_SNAPSHOTS:
-        for days in STEP_RETENTION_DAYS:
+        oldest = _oldest_snapshot_age_days(schema, table)
+        steps = (list(range(oldest - STEP_DAYS, RETENTION_DAYS, -STEP_DAYS))
+                 if oldest and oldest > RETENTION_DAYS + STEP_DAYS else STEP_RETENTION_DAYS)
+        for days in steps:
+            if deadline is not None and time.monotonic() > deadline:
+                print(f"⏸  {schema}.{table}: 時間切れで >{days}d から先は次回")
+                return "partial"
             if not _execute(
                 f"Expired snapshots (>{days}d)",
                 f"ALTER TABLE {rel} EXECUTE expire_snapshots(retention_threshold => '{days}d')",
                 schema, table,
             ):
-                return False
-    return _execute(
+                return "skipped"
+    if deadline is not None and time.monotonic() > deadline:
+        return "partial"
+    return "done" if _execute(
         "Expired snapshots",
         f"ALTER TABLE {rel} EXECUTE expire_snapshots(retention_threshold => '{RETENTION}')",
         schema, table,
-    )
+    ) else "skipped"
 
 
 def remove_orphans(schema: str, table: str) -> bool:
@@ -220,12 +247,18 @@ def _reclaim_in_budget(budget_seconds: int) -> dict:
             continue
         t0 = time.monotonic()
         try:
-            ok = expire_table(schema, table, -neg_n)
+            ok = expire_table(schema, table, -neg_n, deadline=started + budget_seconds)
         except Exception as e:  # noqa: BLE001
             # 1表の失敗で全体を止めない。次の週にまた先頭の方に来る
             print(f"⚠️ reclaim 失敗: {schema}.{table}: {str(e)[:200]}")
             continue
-        if not ok:
+        if ok == "partial":
+            # 途中まででも記録して後ろに回す（同じ巨大な表が毎回先頭に来て、他の表が永久に待たされないように）
+            state[f"{schema}.{table}"] = datetime.date.today().isoformat()
+            _save_state(state)
+            done.append(f"{schema}.{table}({-neg_n}版, 途中まで, {int(time.monotonic() - t0)}s)")
+            continue
+        if ok != "done":
             continue
         # 版を消し終えた時点で記録する。orphan 削除の途中で timeout に殺されても、
         # 同じ表をもう一度先頭からやり直さない（2026-11-07: aw_afk_events は
@@ -250,6 +283,36 @@ def _reclaim_in_budget(budget_seconds: int) -> dict:
     return {"done": len(done), "deferred": len(skipped_for_budget)}
 
 
+# ★古い管理ファイル（metadata.json）を書き込みのたびに消す（2026-11-20）★
+# Iceberg は書き込みのたびに、全部の版の一覧を書いた metadata.json を新しく作る。既定では古いものを消さないので、
+# 10分ごとの書き込みで 1個10〜20MB の metadata.json が表ごとに2〜3万個たまり、iceberg バケットが 6.7TiB になった
+# （データ本体は全表で約13GB）。Trino 480 から表の設定で「直近 N 個だけ残して古いものは消す」ができる。
+# 11/20 に全表へ手で付けた。ここでは毎晩、付いていない表（dbt が新しく作った表など）に付け直す。
+# 一覧から外れた古いもの（設定前に溜まった分）は自動では消えないので、remove_orphan_files で消す。
+METADATA_PREVIOUS_VERSIONS = 10
+
+
+def ensure_metadata_cleanup(tables: list[tuple[str, str]]) -> None:
+    fixed = []
+    for schema, table in tables:
+        try:
+            df = TRINO.execute_query(
+                f'SELECT value FROM "{schema}"."{table}$properties" '
+                "WHERE key = 'write.metadata.delete-after-commit.enabled'"
+            )
+            if len(df) and str(df.iloc[0]["value"]).lower() == "true":
+                continue
+            TRINO.execute_action(
+                f'ALTER TABLE "{schema}"."{table}" SET PROPERTIES delete_after_commit_enabled = true, '
+                f"max_previous_versions = {METADATA_PREVIOUS_VERSIONS}"
+            )
+            fixed.append(f"{schema}.{table}")
+        except Exception as e:  # noqa: BLE001 - 1表の失敗で掃除全体を止めない
+            log.warning(f"metadata cleanup の設定に失敗: {schema}.{table}: {str(e)[:160]}")
+    if fixed:
+        print(f"古い管理ファイルを消す設定を付けた: {', '.join(fixed)}")
+
+
 @flow(name="Iceberg Compaction", log_prints=True, timeout_seconds=COMPACTION_TIMEOUT_SECONDS)
 def iceberg_compaction_flow(reclaim: bool = False):
     """Compact + optionally reclaim all lifeos Iceberg tables.
@@ -260,6 +323,7 @@ def iceberg_compaction_flow(reclaim: bool = False):
     mode = "optimize + reclaim（予算内・続きから）" if reclaim else "optimize only"
     print(f"=== Maintaining all lifeos Iceberg tables ({mode}) ===")
     tables = discover_tables()
+    ensure_metadata_cleanup(tables)
     for schema, table in tables:
         maintain_table(schema, table, reclaim=False)
     print(f"Optimize complete ({len(tables)} tables).")
