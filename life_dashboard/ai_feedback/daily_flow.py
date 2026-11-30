@@ -688,6 +688,35 @@ def build_daily_context(day_date: str, night_date: str, eval_date: str) -> dict:
             }
             for p in problems
         ]
+        # ★課題の状態の指標（2026-11-12）★ 指標を書いてある課題だけ、今の値と起票時・4週前・目安を付ける。
+        # 重さの付け直し（review_problem_labels）と「閉じてよいか」の提案がこれを根拠にする。
+        try:
+            states = {int(e["issue_id"]): e for e in it.evaluate_problems(eval_date)}
+            for p in ctx["problems"]:
+                e = states.get(p["number"])
+                if not e or e.get("current_value") is None:
+                    continue
+                p["state"] = {
+                    "metric": readable(e.get("metric_name")),
+                    "unit": e.get("metric_unit"),
+                    "baseline": e.get("baseline_value"),
+                    "value_4w_ago": e.get("value_4w_ago"),
+                    "current": round(float(e["current_value"]), 2),
+                    "target": e.get("target_value"),
+                    "direction": e.get("target_direction"),
+                    "days_meeting_target": e.get("target_streak"),
+                    "measurement_hold": (
+                        {k: e["measurement_hold"][k] for k in ("since", "until", "what")}
+                        if e.get("measurement_hold") else None
+                    ),
+                }
+            asked = it.suggest_problem_closes(list(states.values()), eval_date)
+            if asked:
+                ctx["close_suggested_today"] = [
+                    {"number": int(a["issue_id"]), "title": a["title"]} for a in asked
+                ]
+        except Exception as ex:  # noqa: BLE001
+            print(f"⚠️ 課題の指標の評価に失敗（指標なしで続行）: {ex}")
 
     # untested の課題に介入が紐づいていたら testing に戻す。
     # ★評価より先に走らせる★ 復帰時に baseline を打ち直すので、
@@ -1043,6 +1072,7 @@ def attach_condition(ctx: dict, day_date: str) -> dict | None:
     ctx["condition"] = {
         "level": result["level"],
         "level_label": result["level_label"],
+        "precursors": result.get("precursors") or [],
         "signals": result["signals"],
         "events": result["events"],
         "escalation_reason": result["escalation_reason"],
@@ -1262,6 +1292,15 @@ _MODE_OPTIMIZE = """\
 `problems` は**実在する課題**で、severity（S1が最も実害が近い）付きです。
 仮説とは別物で、**仮説が反証されても課題は生きています**。
 「何が重いか」はこの severity で判断してください。仮説の数や言及回数ではありません。
+`state` がある課題は、その課題の状態を表す数字です（`baseline`=起票時、`value_4w_ago`=4週前、`current`=今、
+`target`=解決の目安、`days_meeting_target`=目安を続けて満たしている日数）。課題が良くなっている・悪くなっている
+ことを伝えるときはこの数字を根拠にしてください。`measurement_hold` があるものは計測の切替中なので良し悪しを言わない。
+`condition.signals` のうち `precursor` が付いたものは、**崩れの予兆**です。この人の過去のデータで、
+その変化が出たあと業務・勉強・開発の時間が普段より落ちることが多かったもの（`precursor.of` 回の崩れのうち
+`preceded` 回の前に出ていた、平均 `lead_days` 日前）。見守りの段階に関係なく、出ていれば1文で伝え、
+崩れる前にできる負担の小さい手当てを1つ添えてください。断定はせず「過去にはこのあと崩れることが多かった」と言う。
+`close_suggested_today` があれば、その課題は目安を続けて満たしたので「閉じてよいか」をチケットで本人に聞いた、
+と1文で伝えてください（閉じるかは本人が決める）。
 
 `graduated_today` があれば、その仮説は metric の目標を連続で達成したので
 検証を完了し、日次の実況から外れました。**1文で卒業を伝えてください。**
@@ -1450,6 +1489,8 @@ _LABEL_REVIEW_PROMPT = """\
 - 軽くするのは、本人の言葉（「最近は全くない」「昔ほどではない」「良くなってきた」など）があるか、
   関連データが2週間以上はっきり良い方向にあるときだけ。「変化なし」と言われたものは動かさない
 - 重くするのは、本人の訴えが増えた・データがはっきり悪化しているとき
+- 課題に「指標」が付いていれば、それを一番の根拠にしてよい。起票時・4週前より目安の方向に2週間以上
+  はっきり進んでいれば軽く、逆向きに悪化していれば重くする（計測の切替中と書かれたものは動かさない）
 - 情報が無い課題は触らない（古いだけでは動かさない）
 - 1日に付け直すのは最大3件。迷ったら付け直さない
 - reason は本人が読んでも分かる日本語1〜2文（列名や英字コードを書かない）
@@ -1477,6 +1518,7 @@ def review_problem_labels(ctx: dict, api_key: str) -> list[str]:
     problems = it.load_problems()
     if not problems:
         return []
+    states = {p["number"]: p.get("state") for p in ctx.get("problems") or [] if p.get("state")}
     blocks = []
     for pr in problems:
         try:
@@ -1484,6 +1526,15 @@ def review_problem_labels(ctx: dict, api_key: str) -> list[str]:
         except Exception:  # noqa: BLE001
             cs = []
         lines = [f"#{pr['number']} {pr['title']}  [今: {pr['severity'] or '未設定'}/{pr['priority'] or '未設定'}]"]
+        st = states.get(pr["number"])
+        if st:
+            u = st.get("unit") or ""
+            arrow = {"increase": "増やしたい", "decrease": "減らしたい"}.get(st.get("direction") or "", "")
+            lines.append(
+                f"  指標: {st['metric']}（{arrow}） 起票時 {st.get('baseline')}{u} / 4週前 {st.get('value_4w_ago')}{u} / "
+                f"今 {st['current']}{u} / 目安 {st.get('target')}{u}・目安を満たして {st.get('days_meeting_target')}日"
+                + ("（計測の切替中なので判断しない）" if st.get("measurement_hold") else "")
+            )
         lines += [f"  - {c['date']}: {c['body'][:300].replace(chr(10), ' ')}" for c in cs]
         blocks.append("\n".join(lines))
     data = {

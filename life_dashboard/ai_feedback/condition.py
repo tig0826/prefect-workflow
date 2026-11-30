@@ -48,6 +48,22 @@ RECENT_DAYS = 5          # 直近5日のうち
 SUSTAIN_DAYS = 3         # 3日以上ずれていたら「続いている」
 EVENT_WINDOW = 7         # 食事のできごとは直近7日で数える
 
+# ── 崩れの予兆（2026-11-12）──
+# 「その信号が出ていたあと、業務・勉強・開発の時間が普段より落ちた（active_down が始まった）ことが
+#  どれくらい多かったか」を過去のデータで確かめ、当たっていた信号だけを「予兆」として扱う。
+# 結果は Prefect Variable に置き、PRECURSOR_REFRESH_DAYS ごとに自動で計算し直す（データが増えるほど確かになる）。
+PRECURSOR_VAR = "condition_precursors"
+PRECURSOR_HORIZON = 14          # 信号が出てから何日以内の崩れを「当たり」とするか
+PRECURSOR_HISTORY_DAYS = 400    # 何日さかのぼって確かめるか
+PRECURSOR_REFRESH_DAYS = 30
+PRECURSOR_MIN_LIFT = 1.4        # 信号が出ていた後の崩れやすさが、ふだんの何倍以上なら予兆とみなすか
+PRECURSOR_MIN_PRECEDED = 0.5    # 過去の崩れの何割以上の前に出ていたか
+PRECURSOR_MIN_ONSETS = 3        # 崩れがこれより少ないうちは判定しない
+OUTCOME_KEY = "active_down"
+# 記録そのものが取れなかった期間（端末の故障など）。ここで始まった「崩れ」は数えない。
+# Prefect Variable condition_backtest_exclude（[["YYYY-MM-DD","YYYY-MM-DD"], ...]）で足せる
+DEFAULT_BACKTEST_EXCLUDE = [["2026-11-06", "2026-11-10"]]
+
 ESCALATE_DAYS = 14       # 「注意」が2週間続いたら「警戒」（うつ病の診断基準が「2週間以上の持続」を目安にしているのにならう）
 
 # 重い食事 = その人の普段の上位10%（90パーセンタイル）を超え、かつ下の下限も超える食事区分
@@ -75,6 +91,9 @@ SIGNALS: list[Signal] = [
     Signal("sleep_short", "睡眠が短い", "sleep_h", "low", 0.75, "時間"),
     Signal("sleep_long", "寝すぎている・起きられない", "sleep_h", "high", 1.5, "時間"),
     Signal("bedtime_late", "寝る時刻が遅い", "bed_h", "high", 1.0, "時"),
+    # 直近7日の寝る時刻のばらつき（標準偏差）。2026-11-12 追加。週単位で見ると業務時間と最も強く
+    # 結びついていた（r=-0.50）。遅い・早いより「日によって違う」ことの方が崩れの前に出ていた
+    Signal("bed_irregular", "寝る時刻が日によってばらつく", "bed_sd7", "high", 0.5, "時間"),
     Signal("rhr_high", "安静時心拍が高い", "rhr", "high", 3, "bpm"),
     Signal("hrv_low", "心拍変動（HRV）が低い", "hrv", "low", 5, "ms"),
     Signal("steps_low", "歩数が少ない", "steps", "low", 1500, "歩"),
@@ -257,12 +276,54 @@ def _deviates(v: float, med: float, spread: float, sig: Signal) -> bool:
     return abs(v - med) > th
 
 
-def evaluate(days: list[dict], target: str, prev_scores: list[int] | None = None) -> dict:
+def add_rolling(days: list[dict]) -> list[dict]:
+    """日をまたいで計算する値を足す（古い順の days をそのまま書き換える）。
+
+    bed_sd7: 直近7日（当日を含む）の寝る時刻の標準偏差。4日以上の記録が無ければ None。
+    """
+    beds = [d.get("bed_h") for d in days]
+    for i, d in enumerate(days):
+        if "bed_sd7" in d:
+            continue
+        w = [b for b in beds[max(0, i - 6): i + 1] if b is not None]
+        d["bed_sd7"] = statistics.stdev(w) if len(w) >= 4 else None
+    return days
+
+
+def signal_state(by_date: dict, t: datetime.date, sig: Signal) -> dict | None:
+    """t の時点で、その信号が「普段から離れた状態が続いている」か。判定できなければ None。"""
+    def ok(ds: str) -> bool:
+        return (not sig.workday_only) or is_workday(ds)
+
+    base_dates = [_iso(t - datetime.timedelta(days=i)) for i in range(BASELINE_FROM, BASELINE_TO - 1, -1)]
+    recent_dates = [_iso(t - datetime.timedelta(days=i)) for i in range(RECENT_DAYS - 1, -1, -1)]
+    base = [by_date[ds].get(sig.field) for ds in base_dates
+            if ds in by_date and by_date[ds].get(sig.field) is not None and ok(ds)]
+    if len(base) < MIN_BASELINE_DAYS:
+        return None
+    med, spread = _robust(base)
+    evaluable, hits = 0, []
+    for ds in recent_dates:
+        row = by_date.get(ds)
+        if not row or row.get(sig.field) is None or not ok(ds):
+            continue
+        evaluable += 1
+        if _deviates(row[sig.field], med, spread, sig):
+            hits.append(ds)
+    if evaluable < SUSTAIN_DAYS:
+        return None
+    return {"on": len(hits) >= SUSTAIN_DAYS, "hits": hits, "evaluable": evaluable, "median": med}
+
+
+def evaluate(days: list[dict], target: str, prev_scores: list[int] | None = None,
+             precursors: dict | None = None) -> dict:
     """days は target を含む過去 BASELINE_FROM 日以上の日ごとの値（古い順）。
 
     prev_scores は target より前の日のスコア（古い順）。「注意」が続いているかの判定に使う。
     （段階ではなくスコアで見るのは、一度「警戒」になると自分自身を根拠に下がらなくなるのを防ぐため）
+    precursors は load_precursors() の結果。当たっていた信号に「予兆」の印を付ける（スコアは変えない）。
     """
+    add_rolling(days)
     by_date = {d["date"]: d for d in days}
     t = datetime.date.fromisoformat(target)
     base_dates = [_iso(t - datetime.timedelta(days=i)) for i in range(BASELINE_FROM, BASELINE_TO - 1, -1)]
@@ -271,29 +332,19 @@ def evaluate(days: list[dict], target: str, prev_scores: list[int] | None = None
 
     sustained: list[dict] = []
     for sig in SIGNALS:
-        def ok(ds: str) -> bool:
-            return (not sig.workday_only) or is_workday(ds)
-
-        base = [by_date[ds][sig.field] for ds in base_dates
-                if ds in by_date and by_date[ds][sig.field] is not None and ok(ds)]
-        if len(base) < MIN_BASELINE_DAYS:
+        st = signal_state(by_date, t, sig)
+        if not st or not st["on"]:
             continue
-        med, spread = _robust(base)
-        evaluable, hits = 0, []
-        for ds in recent_dates:
-            row = by_date.get(ds)
-            if not row or row[sig.field] is None or not ok(ds):
-                continue
-            evaluable += 1
-            if _deviates(row[sig.field], med, spread, sig):
-                hits.append(ds)
-        if evaluable >= SUSTAIN_DAYS and len(hits) >= SUSTAIN_DAYS:
-            latest = by_date[hits[-1]][sig.field]
-            sustained.append({
-                "key": sig.key, "label": sig.label, "unit": sig.unit,
-                "days": len(hits), "of": evaluable,
-                "recent": round(latest, 1), "usual": round(med, 1),
-            })
+        latest = by_date[st["hits"][-1]][sig.field]
+        item = {
+            "key": sig.key, "label": sig.label, "unit": sig.unit,
+            "days": len(st["hits"]), "of": st["evaluable"],
+            "recent": round(latest, 1), "usual": round(st["median"], 1),
+        }
+        pre = (precursors or {}).get("signals", {}).get(sig.key)
+        if pre and pre.get("is_precursor"):
+            item["precursor"] = {k: pre[k] for k in ("preceded", "of", "lead_days", "lift")}
+        sustained.append(item)
 
     # 普段つけている食事の記録が途切れている（調子が悪いときほど記録しなくなる）
     base_logged = [by_date[ds]["meal_logged"] for ds in base_dates if ds in by_date]
@@ -355,10 +406,132 @@ def evaluate(days: list[dict], target: str, prev_scores: list[int] | None = None
         "level": level,
         "level_label": LEVEL_LABELS[level],
         "score": score,
+        "precursors": [s["label"] for s in sustained if s.get("precursor")],
         "signals": sustained,
         "events": events,
         "escalation_reason": reason,
     }
+
+
+# ─────────────────────────────────────────────────────────────
+# 予兆の当たり外れを過去のデータで確かめる（2026-11-12）
+# ─────────────────────────────────────────────────────────────
+
+def backtest(days: list[dict], horizon: int = PRECURSOR_HORIZON,
+             exclude: list[list[str]] | None = None) -> dict:
+    """各信号が、過去の「崩れ」（OUTCOME_KEY が新たに始まった日）の前にどれだけ出ていたかを数える。
+
+    返す signals[key]:
+      fired_days … 信号が出ていた日数（崩れの最中の日は除く）
+      precision  … 信号が出ていた日のうち、horizon 日以内に崩れが始まった割合
+      base_rate  … どの日でもよいときに、horizon 日以内に崩れが始まる割合
+      lift       … precision / base_rate（1 より大きいほど「出ていると崩れやすい」）
+      preceded / of … 崩れ of 回のうち、直前 horizon 日に信号が出ていた回数
+      lead_days  … 出始めから崩れまでの平均日数
+    """
+    add_rolling(days)
+    by_date = {d["date"]: d for d in days}
+    dates = [d["date"] for d in days]
+    excl = [(a, b) for a, b in (exclude or [])]
+    sig_by_key = {s.key: s for s in SIGNALS}
+    state: dict[str, list] = {}
+    for key, sig in sig_by_key.items():
+        col = []
+        for ds in dates:
+            st = signal_state(by_date, datetime.date.fromisoformat(ds), sig)
+            col.append(None if st is None else st["on"])
+        state[key] = col
+    out_col = state[OUTCOME_KEY]
+    onsets = [i for i in range(1, len(dates))
+              if out_col[i] is True and out_col[i - 1] is False
+              and not any(a <= dates[i] <= b for a, b in excl)]
+    n_days = len(dates)
+    result = {"computed": dates[-1] if dates else None, "horizon": horizon,
+              "onsets": [dates[i] for i in onsets], "signals": {}}
+    for key, col in state.items():
+        if key == OUTCOME_KEY:
+            continue
+        n_all = hit_all = n_f = hit_f = 0
+        for i in range(n_days - horizon):
+            if out_col[i] is not False:
+                continue
+            nxt = any(i < o <= i + horizon for o in onsets)
+            n_all += 1
+            hit_all += nxt
+            if col[i] is True:
+                n_f += 1
+                hit_f += nxt
+        leads = []
+        for o in onsets:
+            for i in range(max(0, o - horizon), o):
+                if col[i] is True:
+                    leads.append(o - i)
+                    break
+        precision = hit_f / n_f if n_f else 0.0
+        base = hit_all / n_all if n_all else 0.0
+        lift = precision / base if base else 0.0
+        preceded, of = len(leads), len(onsets)
+        result["signals"][key] = {
+            "label": sig_by_key[key].label,
+            "fired_days": n_f, "precision": round(precision, 2), "base_rate": round(base, 2),
+            "lift": round(lift, 2), "preceded": preceded, "of": of,
+            "lead_days": round(sum(leads) / len(leads), 1) if leads else None,
+            "is_precursor": (of >= PRECURSOR_MIN_ONSETS and lift >= PRECURSOR_MIN_LIFT
+                             and preceded / of >= PRECURSOR_MIN_PRECEDED),
+        }
+    return result
+
+
+def _backtest_exclude() -> list[list[str]]:
+    try:
+        from prefect.variables import Variable
+
+        v = Variable.get("condition_backtest_exclude", default=None)
+        if isinstance(v, list):
+            return [list(x) for x in v]
+    except Exception:  # noqa: BLE001
+        pass
+    return DEFAULT_BACKTEST_EXCLUDE
+
+
+def load_precursors(target: str, force: bool = False) -> dict:
+    """保存してある当たり外れを返す。無い・古いときは計算し直して保存する。失敗したら空。"""
+    from prefect.variables import Variable
+
+    cached = None
+    try:
+        cached = Variable.get(PRECURSOR_VAR, default=None)
+    except Exception:  # noqa: BLE001
+        pass
+    fresh = (
+        isinstance(cached, dict) and cached.get("computed")
+        and (datetime.date.fromisoformat(target) - datetime.date.fromisoformat(cached["computed"])).days
+        < PRECURSOR_REFRESH_DAYS
+    )
+    if fresh and not force:
+        return cached
+    try:
+        t = datetime.date.fromisoformat(target)
+        days = fetch_days(_iso(t - datetime.timedelta(days=PRECURSOR_HISTORY_DAYS)), target)
+        res = backtest(days, exclude=_backtest_exclude())
+        Variable.set(PRECURSOR_VAR, res, overwrite=True)
+        print_precursors(res)
+        return res
+    except Exception as e:  # noqa: BLE001
+        print(f"⚠️ 予兆の当たり外れを計算できなかった（予兆の印なしで続行）: {e}")
+        return cached if isinstance(cached, dict) else {}
+
+
+def print_precursors(res: dict) -> None:
+    print(f"🔎 予兆の当たり外れ（{res.get('computed')} 時点、崩れ {len(res.get('onsets') or [])} 回: "
+          f"{', '.join(res.get('onsets') or [])}）")
+    rows = sorted((res.get("signals") or {}).values(), key=lambda r: -r["lift"])
+    for r in rows:
+        if not r["fired_days"]:
+            continue
+        mark = "◎予兆" if r["is_precursor"] else "  "
+        print(f"   {mark} {r['label']}: 出た{r['fired_days']}日 / 崩れやすさ {r['lift']}倍 / "
+              f"崩れ{r['of']}回のうち{r['preceded']}回の前に出ていた（平均{r['lead_days']}日前）")
 
 
 # ─────────────────────────────────────────────────────────────
@@ -421,16 +594,17 @@ def evaluate_and_save(target: str, backfill_days: int = 0) -> dict:
     _ensure_table()
     days = fetch_days(_iso(first - datetime.timedelta(days=BASELINE_FROM)), target)
     scores = _prev_scores(_iso(first))
+    precursors = load_precursors(target)
     results = []
     for i in range(backfill_days, -1, -1):
         ds = _iso(t - datetime.timedelta(days=i))
-        r = evaluate(days, ds, scores)
+        r = evaluate(days, ds, scores, precursors)
         scores.append(r["score"])
         results.append(r)
     _save(results)
     result = results[-1]
     print(f"🩺 コンディション {target}: {result['level_label']}（score {result['score']}）"
-          f" 信号 {[s['key'] for s in result['signals']]} できごと {len(result['events'])}件")
+          f" 信号 {[s['key'] for s in result['signals']]} 予兆 {result['precursors']} できごと {len(result['events'])}件")
     if backfill_days:
         dist = {lbl: sum(1 for r in results if r["level"] == lv) for lv, lbl in LEVEL_LABELS.items()}
         print(f"   {len(results)}日分を作り直した: {dist}")
@@ -509,14 +683,18 @@ def maybe_alert(result: dict, prev: int | None) -> bool:
 
 
 @flow(name="Condition Check", log_prints=True)
-def condition_flow(target_date: str | None = None, backfill_days: int = 0, alert: bool = False):
+def condition_flow(target_date: str | None = None, backfill_days: int = 0, alert: bool = False,
+                   backtest_now: bool = False):
     """手動実行・過去分の作り直し用。通常は日次FBの中で毎日呼ばれる。
 
     backfill_days > 0 なら target_date から遡って作り直す（画面の推移表示用）。
     alert=True なら、target_date で「警戒」に上がっていればメールする。
+    backtest_now=True なら、予兆の当たり外れを今すぐ計算し直してログに出す（通常は30日ごとに自動）。
     """
     if target_date is None:
         target_date = (datetime.datetime.now(JST).date() - datetime.timedelta(days=1)).isoformat()
+    if backtest_now:
+        load_precursors(target_date, force=True)
     prev = previous_level(target_date) if alert else None
     result = evaluate_and_save(target_date, backfill_days)
     if alert:

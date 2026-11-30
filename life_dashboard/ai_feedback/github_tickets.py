@@ -159,6 +159,17 @@ def parse_metric(body: str) -> dict:
     }
 
 
+def _metric_kv(body: str) -> dict[str, str]:
+    """<!-- metric --> の中身を key: value の辞書で返す（parse_metric が見ない項目用）。"""
+    m = _METRIC_BLOCK.search(body or "")
+    kv: dict[str, str] = {}
+    for line in (m.group(1).splitlines() if m else []):
+        if ":" in line:
+            k, v = line.split(":", 1)
+            kv[k.strip()] = v.strip()
+    return kv
+
+
 def _set_metric_field(body: str, key: str, value: str) -> str:
     """本文の <!-- metric --> 内の1項目を書き換える。
 
@@ -205,6 +216,11 @@ def load_problems() -> list[dict]:
                 "priority": _label_value(i, "pri:"),
                 "size": _label_value(i, "size:"),
                 "status": _label_value(i, "status:") or "open",
+                "created_at": (i.get("created_at") or "")[:10],
+                # 課題の状態を表す指標（任意。2026-11-12）。書き方は仮説と同じ <!-- metric --> と ```sql。
+                # 無い課題は従来どおりコメントだけで判断する。
+                **parse_metric(i.get("body") or ""),
+                "close_suggested": _metric_kv(i.get("body") or "").get("close_suggested"),
             }
         )
     # S1 が先、次に P0

@@ -146,6 +146,63 @@ def load_active_issues() -> list[dict]:
 
 
 # ─────────────────────────────────────────────────────────────
+# 課題（life:problem）の状態の指標（2026-11-12）
+# ─────────────────────────────────────────────────────────────
+# 以前は課題に数字が無く、重さの付け直し（daily_flow.review_problem_labels）はコメントしか読んでいなかった。
+# そのため #19「平日の業務時間が2h/日で止まっている」は、実際に5〜6h/日まで戻っても、
+# 誰かがコメントを書かない限り重いまま残っていた。
+# 課題の本文に仮説と同じ形式で指標を書いておくと、毎日評価して履歴に積み、
+# ラベルの付け直しと「閉じてよいか」の提案に使う。閉じるのは本人（提案だけ）。
+PROBLEM_CLOSE_SUGGEST_DAYS = 14   # 目安をこの日数続けて満たしたら、閉じてよいか本人に聞く
+
+
+def evaluate_problems(eval_date: str) -> list[dict]:
+    """指標を持つ課題を評価して履歴に積み、状態を付けて返す（指標が無い課題は含めない）。"""
+    out = []
+    for p in load_problems():
+        if not p.get("metric_sql"):
+            continue
+        issue = {**p, "issue_id": str(p["number"])}
+        value, error = evaluate_metric(issue, eval_date)
+        record_metric(issue["issue_id"], eval_date, value, None, error)
+        e = {**issue, "current_value": value, "eval_error": error,
+             "history": metric_history(issue["issue_id"], days=60),
+             # 課題は baseline を測り直さないので、切替の保留期間中だけ判断を止める（明けたら普通に読む）
+             "measurement_hold": (lambda h: h if h and not h["rebaseline_due"] else None)(measurement_hold(issue, eval_date))}
+        e["target_streak"] = target_streak(e)
+        vals = daily_values(e["history"])
+        # 4週前との比較（履歴が短いうちは baseline と比べる）
+        past = [v for d, v in vals if d <= (datetime.date.fromisoformat(eval_date) - datetime.timedelta(days=28)).isoformat()]
+        e["value_4w_ago"] = past[-1] if past else None
+        out.append(e)
+    return out
+
+
+def suggest_problem_closes(evaluated_problems: list[dict], eval_date: str) -> list[dict]:
+    """目安を続けて満たしている課題に「閉じてよいか」を1度だけコメントで聞く。閉じはしない。"""
+    asked = []
+    for e in evaluated_problems:
+        if e.get("measurement_hold") or e.get("close_suggested") or e.get("target_value") is None:
+            continue
+        if (e.get("target_streak") or 0) < PROBLEM_CLOSE_SUGGEST_DAYS:
+            continue
+        note = (
+            f"[auto] 「{e.get('metric_name')}」が目安 {e.get('target_value')} を "
+            f"{e['target_streak']}日続けて満たしています（起票時 {e.get('baseline_value')} → 今 {round(e['current_value'], 1)}）。"
+            f"この課題は解決したと考えてよさそうです。閉じてよければ、ダッシュボードのチャットでそう伝えてください"
+            f"（自動では閉じません）。"
+        )
+        try:
+            gt.set_metric_fields(int(e["issue_id"]), {"close_suggested": eval_date}, note)
+        except Exception as ex:  # noqa: BLE001
+            print(f"⚠️ #{e['issue_id']}: 閉じる提案のコメントに失敗: {ex}")
+            continue
+        print(f"💬 #{e['issue_id']}: 閉じてよいか本人に確認")
+        asked.append(e)
+    return asked
+
+
+# ─────────────────────────────────────────────────────────────
 # 計測の切替（2026-11-08）
 # ─────────────────────────────────────────────────────────────
 # データ元が変わると、行動が同じでも値の水準が変わる。切替前に測った baseline と

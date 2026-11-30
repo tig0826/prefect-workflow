@@ -319,6 +319,20 @@ open / testing / untested
 - 人に頼ることは一般的な言い方（身近な人・医療機関・相談窓口）で勧める。個別の相談先は持たない
 - デリバリーアプリ名は Prefect Variable `care_delivery_apps`（カンマ区切り）で上書きできる
 
+### 崩れの予兆（2026-11-12）
+- 各信号が、過去に「業務・勉強・開発の時間が普段より落ちた（active_down が始まった）」前にどれだけ出ていたかを
+  `condition.backtest()` で数え、当たっていたもの（崩れやすさ1.4倍以上・崩れの半分以上の前に出ていた・崩れ3回以上）だけに
+  「予兆」の印を付ける。結果は Prefect Variable `condition_precursors`。30日ごとに自動で計算し直す
+- 今すぐ計算し直してログで見る: `uv run prefect deployment run 'Condition Check/life_condition_manual' --param backtest_now=true`
+- 端末の故障などで記録が無かった期間は Variable `condition_backtest_exclude` で除く
+- 2026-11-12 に「寝る時刻のばらつき（直近7日の標準偏差）」を信号に追加。週単位で業務時間と最も強く結びついていた
+- 予兆はスコア（段階）を変えない。日次FBが段階に関係なく1文で伝える
+
+### 課題（life:problem）の状態の指標（2026-11-12）
+- 課題の本文に仮説と同じ形式（`<!-- metric -->` と ```sql）で指標を書くと、日次フローが毎日評価し（ai_metric_history）、
+  ラベルの付け直しの根拠に使う。目安（target）を14日続けて満たしたら「閉じてよいか」を1度だけコメントで聞く（閉じはしない）
+- 書いてあるもの: #19 平日の業務時間（4週平均）、#22 入眠時刻（14日平均）、#30 体重（7日平均・目安は空欄）
+
 ### 初回の過去分作成
 
 `prefect deployment run 'Condition Check/life_condition_manual' -p backfill_days=90`
